@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"mime"
+	"net/http"
 	"net/url"
 	"path/filepath"
 	"strconv"
@@ -28,6 +29,7 @@ type Storage interface {
 	Delete(ctx context.Context, key string) error
 	Exists(ctx context.Context, key string) (bool, error)
 	URL(ctx context.Context, key string, expiry time.Duration) (string, error)
+	PresignPut(ctx context.Context, key string, expiry time.Duration, options ...PutOption) (string, error)
 }
 
 // PutOptions configures uploaded object metadata.
@@ -272,6 +274,48 @@ func (s *S3Storage) URL(ctx context.Context, key string, expiry time.Duration) (
 		expiry = 15 * time.Minute
 	}
 	presigned, err := s.client.PresignedGetObject(ctx, s.bucket, key, expiry, nil)
+	if err != nil {
+		return "", err
+	}
+	return presigned.String(), nil
+}
+
+// PresignPut returns a temporary presigned URL for a direct client -> S3 PUT
+// upload, so large files never pass through the application server.
+//
+// Typical two-step flow:
+//
+//	POST /uploads/presign  -> server returns { "url": ..., "key": ... }
+//	client PUTs the file to that URL directly
+//	POST /uploads/complete -> server validates and records the object
+//
+// When WithContentType is given, the content type is included into the
+// signature: the client MUST send the exact same Content-Type header.
+func (s *S3Storage) PresignPut(ctx context.Context, key string, expiry time.Duration, options ...PutOption) (string, error) {
+	if s == nil || s.client == nil {
+		return "", errors.New("s3 storage is not configured")
+	}
+	key = cleanObjectKey(key)
+	if key == "" {
+		return "", errors.New("object key is empty")
+	}
+	if expiry <= 0 {
+		expiry = 15 * time.Minute
+	}
+
+	put := PutOptions{}
+	for _, option := range options {
+		if option != nil {
+			option(&put)
+		}
+	}
+
+	var headers http.Header
+	if put.ContentType != "" {
+		headers = http.Header{"Content-Type": []string{put.ContentType}}
+	}
+
+	presigned, err := s.client.PresignHeader(ctx, http.MethodPut, s.bucket, key, expiry, nil, headers)
 	if err != nil {
 		return "", err
 	}
