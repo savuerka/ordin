@@ -130,11 +130,19 @@ func testApp(store Store) *framework.App {
 
 func doRequest(t *testing.T, app *framework.App, method, target, body string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
 	t.Helper()
+	return run(app, newJSONRequest(method, target, body, cookies...))
+}
+
+func newJSONRequest(method, target, body string, cookies ...*http.Cookie) *http.Request {
 	req := httptest.NewRequest(method, target, strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	for _, cookie := range cookies {
 		req.AddCookie(cookie)
 	}
+	return req
+}
+
+func run(app *framework.App, req *http.Request) *httptest.ResponseRecorder {
 	rec := httptest.NewRecorder()
 	app.ServeHTTP(rec, req)
 	return rec
