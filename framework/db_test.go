@@ -1,6 +1,8 @@
 package framework
 
 import (
+	"context"
+	"errors"
 	"reflect"
 	"testing"
 )
@@ -58,6 +60,9 @@ func TestBindPlaceholdersSkipsLiterals(t *testing.T) {
 		{"SELECT * FROM t WHERE a = 'it''s ?' AND b = ?", "SELECT * FROM t WHERE a = 'it''s ?' AND b = $1"},
 		{`SELECT * FROM t WHERE "weird?col" = ?`, `SELECT * FROM t WHERE "weird?col" = $1`},
 		{"SELECT * FROM t -- what?\nWHERE a = ?", "SELECT * FROM t -- what?\nWHERE a = $1"},
+		{"SELECT /* what? */ * FROM t WHERE a = ?", "SELECT /* what? */ * FROM t WHERE a = $1"},
+		{"SELECT $$what?$$, ?", "SELECT $$what?$$, $1"},
+		{"SELECT $body$what?$body$, ?", "SELECT $body$what?$body$, $1"},
 		{"SELECT 1", "SELECT 1"},
 	}
 	for _, tc := range cases {
@@ -80,6 +85,26 @@ func TestUpdateSQL(t *testing.T) {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 	_ = q
+}
+
+func TestUnsafeMutationsAreRejected(t *testing.T) {
+	db := &DB{sql: nil}
+	if err := db.Table("users").Update(context.Background(), map[string]any{"active": false}); !errors.Is(err, ErrUnsafeMutation) {
+		t.Fatalf("Update without WHERE: expected ErrUnsafeMutation, got %v", err)
+	}
+	if err := db.Table("users").Delete(context.Background()); !errors.Is(err, ErrUnsafeMutation) {
+		t.Fatalf("Delete without WHERE: expected ErrUnsafeMutation, got %v", err)
+	}
+}
+
+func TestInvalidIdentifiersAreRejectedBeforeDatabaseAccess(t *testing.T) {
+	db := &DB{sql: nil}
+	if err := db.Table("users; DROP TABLE users").Delete(context.Background()); err == nil {
+		t.Fatal("malicious table identifier must be rejected")
+	}
+	if err := db.Table("users").Where("id = ?", 1).Update(context.Background(), map[string]any{"name = 'x' --": "x"}); err == nil {
+		t.Fatal("malicious column identifier must be rejected")
+	}
 }
 
 func TestParseDBTag(t *testing.T) {

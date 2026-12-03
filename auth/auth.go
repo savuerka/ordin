@@ -23,6 +23,8 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -80,6 +82,12 @@ type Config struct {
 	SecureCookie bool
 	// BcryptCost is the bcrypt work factor. Default bcrypt.DefaultCost.
 	BcryptCost int
+	// TrustProxyHeaders allows X-Forwarded-For to be used for session audit
+	// metadata. Enable only behind a trusted proxy that overwrites the header.
+	TrustProxyHeaders bool
+	// TokenGracePeriod keeps a rotated token valid briefly so concurrent browser
+	// requests do not invalidate each other. Default 30 seconds.
+	TokenGracePeriod time.Duration
 }
 
 // Option updates Config.
@@ -105,6 +113,17 @@ func WithBcryptCost(cost int) Option {
 	return func(c *Config) { c.BcryptCost = cost }
 }
 
+// WithTrustedProxyHeaders permits X-Forwarded-For for session IP metadata.
+func WithTrustedProxyHeaders() Option {
+	return func(c *Config) { c.TrustProxyHeaders = true }
+}
+
+// WithTokenGracePeriod configures how long a rotated token remains valid for
+// concurrent in-flight requests. Values below zero are treated as zero.
+func WithTokenGracePeriod(period time.Duration) Option {
+	return func(c *Config) { c.TokenGracePeriod = period }
+}
+
 // Manager implements the authentication logic on top of a Store.
 type Manager struct {
 	store Store
@@ -115,9 +134,10 @@ type Manager struct {
 // NewManager creates a Manager on top of a Store.
 func NewManager(store Store, options ...Option) *Manager {
 	cfg := Config{
-		CookieName: "ordin_session",
-		SessionTTL: 30 * 24 * time.Hour,
-		BcryptCost: bcrypt.DefaultCost,
+		CookieName:       "ordin_session",
+		SessionTTL:       30 * 24 * time.Hour,
+		BcryptCost:       bcrypt.DefaultCost,
+		TokenGracePeriod: 30 * time.Second,
 	}
 	for _, option := range options {
 		if option != nil {
@@ -198,48 +218,81 @@ func (m *Manager) Login(ctx *framework.Context, email, password string) (*User, 
 // Logout invalidates the current session and clears the cookie.
 func (m *Manager) Logout(ctx *framework.Context) error {
 	cookie, err := ctx.Request.Cookie(m.cfg.CookieName)
-	if err != nil || cookie.Value == "" {
+	if errors.Is(err, http.ErrNoCookie) || cookie == nil || cookie.Value == "" {
 		return nil
 	}
+	if err != nil {
+		return err
+	}
 	session, err := m.store.SessionByTokenHash(ctx.Ctx(), hashToken(cookie.Value))
-	if err == nil {
-		_ = m.store.DeleteSession(ctx.Ctx(), session.ID)
+	if errors.Is(err, ErrSessionNotFound) {
+		m.clearCookie(ctx)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("load auth session for logout: %w", err)
+	}
+	if err := m.store.DeleteSession(ctx.Ctx(), session.ID); err != nil {
+		return fmt.Errorf("delete auth session: %w", err)
 	}
 	m.clearCookie(ctx)
 	return nil
 }
 
-// Authenticate resolves the session cookie to a user, rotating the session
-// token (sliding expiration). Returns nil when the request is anonymous.
+// Authenticate resolves the session cookie to a user. It is retained for
+// backward compatibility and treats backend failures as anonymous requests.
+// New middleware and applications should use AuthenticateE so database errors
+// are not confused with invalid credentials.
 func (m *Manager) Authenticate(ctx *framework.Context) *User {
+	user, _ := m.AuthenticateE(ctx)
+	return user
+}
+
+// AuthenticateE resolves the session cookie to a user and distinguishes an
+// anonymous/invalid session (nil, nil) from a backend failure (nil, err).
+func (m *Manager) AuthenticateE(ctx *framework.Context) (*User, error) {
 	cookie, err := ctx.Request.Cookie(m.cfg.CookieName)
-	if err != nil || cookie.Value == "" {
-		return nil
+	if errors.Is(err, http.ErrNoCookie) || cookie == nil || cookie.Value == "" {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
 	}
 
 	session, err := m.store.SessionByTokenHash(ctx.Ctx(), hashToken(cookie.Value))
+	if errors.Is(err, ErrSessionNotFound) {
+		return nil, nil
+	}
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("load auth session: %w", err)
 	}
 	now := m.now()
 	if now.After(session.ExpiresAt) {
-		_ = m.store.DeleteSession(ctx.Ctx(), session.ID)
+		if err := m.store.DeleteSession(ctx.Ctx(), session.ID); err != nil {
+			return nil, fmt.Errorf("delete expired auth session: %w", err)
+		}
 		m.clearCookie(ctx)
-		return nil
+		return nil, nil
 	}
 
 	user, err := m.store.UserByID(ctx.Ctx(), session.UserID)
-	if err != nil || !user.IsActive {
-		return nil
+	if errors.Is(err, ErrUserNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("load authenticated user: %w", err)
+	}
+	if !user.IsActive {
+		return nil, nil
 	}
 
 	// Rotate the token on every authenticated request (Laravel-style).
 	if _, err := m.rotateSession(ctx, session); err != nil {
-		return nil
+		return nil, fmt.Errorf("rotate auth session: %w", err)
 	}
 
 	user.PasswordHash = ""
-	return user
+	return user, nil
 }
 
 func (m *Manager) startSession(ctx *framework.Context, userID int64) (*Session, error) {
@@ -252,7 +305,7 @@ func (m *Manager) startSession(ctx *framework.Context, userID int64) (*Session, 
 		UserID:    userID,
 		TokenHash: hashToken(token),
 		ExpiresAt: now.Add(m.cfg.SessionTTL),
-		IP:        clientIP(ctx),
+		IP:        clientIP(ctx, m.cfg.TrustProxyHeaders),
 		UserAgent: ctx.Request.UserAgent(),
 	}
 	if err := m.store.CreateSession(ctx.Ctx(), session); err != nil {
@@ -268,7 +321,11 @@ func (m *Manager) rotateSession(ctx *framework.Context, session *Session) (strin
 		return "", err
 	}
 	expiresAt := m.now().Add(m.cfg.SessionTTL)
-	if err := m.store.UpdateSessionToken(ctx.Ctx(), session.ID, hashToken(token), expiresAt); err != nil {
+	grace := m.cfg.TokenGracePeriod
+	if grace < 0 {
+		grace = 0
+	}
+	if err := m.store.RotateSessionToken(ctx.Ctx(), session.ID, session.TokenHash, hashToken(token), expiresAt, grace); err != nil {
 		return "", err
 	}
 	m.setCookie(ctx, token, expiresAt)
@@ -321,7 +378,10 @@ func Required() framework.Middleware {
 			if manager == nil {
 				return c.Error(framework.Internal(errors.New("auth is not configured")))
 			}
-			user := manager.Authenticate(c)
+			user, err := manager.AuthenticateE(c)
+			if err != nil {
+				return err
+			}
 			if user == nil {
 				return c.Unauthorized("authentication required")
 			}
@@ -337,7 +397,11 @@ func Optional() framework.Middleware {
 	return func(next framework.HandlerFunc) framework.HandlerFunc {
 		return func(c *framework.Context) error {
 			if manager := ManagerFrom(c); manager != nil {
-				if user := manager.Authenticate(c); user != nil {
+				user, err := manager.AuthenticateE(c)
+				if err != nil {
+					return err
+				}
+				if user != nil {
 					c.Set(userContextKey, user)
 				}
 			}
@@ -437,15 +501,17 @@ func validEmail(email string) bool {
 	return at > 0 && at < len(email)-1 && strings.Contains(email[at:], ".")
 }
 
-func clientIP(c *framework.Context) string {
-	if forwarded := c.Request.Header.Get("X-Forwarded-For"); forwarded != "" {
-		if first, _, ok := strings.Cut(forwarded, ","); ok {
-			return strings.TrimSpace(first)
+func clientIP(c *framework.Context, trustProxyHeaders bool) string {
+	if trustProxyHeaders {
+		if forwarded := c.Request.Header.Get("X-Forwarded-For"); forwarded != "" {
+			first, _, _ := strings.Cut(forwarded, ",")
+			if first = strings.TrimSpace(first); first != "" {
+				return first
+			}
 		}
 	}
-	host := c.Request.RemoteAddr
-	if idx := strings.LastIndex(host, ":"); idx > 0 {
-		return host[:idx]
+	if host, _, err := net.SplitHostPort(c.Request.RemoteAddr); err == nil {
+		return host
 	}
-	return host
+	return c.Request.RemoteAddr
 }

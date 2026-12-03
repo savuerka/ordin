@@ -13,7 +13,7 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: '1.26.11'
           cache: true
 
       - name: gofmt
@@ -34,6 +34,12 @@ jobs:
           version: latest
           install-go: false
 
+      - name: govulncheck
+        uses: golang/govulncheck-action@v1
+        with:
+          go-version-input: '1.26.11'
+          go-package: ./...
+
       - name: unit tests
         run: go test -race ./...
 
@@ -44,7 +50,7 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: '1.26.11'
           cache: true
 
       - name: Start Postgres + S3

@@ -229,7 +229,8 @@ func TestNotFoundUsesErrorEnvelope(t *testing.T) {
 	if rec.Code != http.StatusNotFound || body["code"] != "not_found" || body["error"] != "not found" {
 		t.Fatalf("unexpected 404 envelope: status=%d body=%v", rec.Code, body)
 	}
-	if body["request_id"] == "" {
+	requestID, ok := body["request_id"].(string)
+	if !ok || requestID == "" {
 		t.Fatalf("404 envelope must contain request_id: %v", body)
 	}
 }

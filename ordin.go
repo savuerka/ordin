@@ -60,7 +60,10 @@ type PipelineEvent = framework.PipelineEvent
 type PipelineStepOptions = framework.PipelineStepOptions
 type PipelineStepOption = framework.PipelineStepOption
 
-var ErrCacheMiss = framework.ErrCacheMiss
+var (
+	ErrCacheMiss      = framework.ErrCacheMiss
+	ErrUnsafeMutation = framework.ErrUnsafeMutation
+)
 
 // Error handling: public vs internal errors and stable error codes.
 type HTTPError = framework.HTTPError

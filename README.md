@@ -1,8 +1,11 @@
 # ORDIN
 
-Минималистичный Laravel-like фреймворк на Go: роутинг, группы, middleware, JSON context, простой ORM/query builder для PostgreSQL и SQL-миграции.
+Минималистичный Laravel-like фреймворк на Go: роутинг, middleware, PostgreSQL, auth/authz, views и интеграционные сервисы.
 
-> Это учебный/стартовый каркас, а не production replacement для Laravel, Gin, Echo или GORM.
+📚 **Документация:** https://savuerka.github.io/ordin/  
+📦 **Go API:** https://pkg.go.dev/github.com/savuerka/ordin
+
+> ORDIN развивается до v1: проверяйте migration notes перед обновлением minor-версии.
 
 ## Возможности
 
@@ -32,6 +35,8 @@
 - graceful shutdown с закрытием сервисов, request-id + структурные логи (slog)
 
 ## Подключение
+
+Требуется Go **1.26.11+**.
 
 ```bash
 go get github.com/savuerka/ordin
@@ -752,13 +757,13 @@ app.Use(secure.Headers())
 import "github.com/savuerka/ordin/authz"
 
 policy := authz.New("view-document").
-    Allow(authz.Public()).                                               // публичный ресурс
+    Allow(authz.Public("documents", "is_public")).                       // только строка с is_public=true
     Allow(authz.Owner("documents", "owner_id")).                         // владелец
     Allow(authz.Member("document_members", "document_id", "user_id")).   // участник
     Allow(authz.GroupMember("document_groups", "document_id", "group_id")) // через группу
 
 // Все условия проверяются одним SQL (UNION), без N запросов.
-// Аноним проходит только при authz.Public(), иначе 401; отказ — 403.
+// Аноним проходит только если resource удовлетворяет authz.Public(...), иначе 401/403.
 app.Get("/documents/{id}", authz.Require(db, policy), ShowDocument)
 ```
 

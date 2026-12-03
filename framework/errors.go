@@ -62,13 +62,25 @@ func (e *HTTPError) Unwrap() error {
 	return e.Err
 }
 
-// With attaches a client-visible detail, e.g. err.With("field", "email").
+// With returns a copy with one client-visible detail attached, e.g.
+// err.With("field", "email"). Reserved envelope keys cannot be overridden.
+// Returning a copy makes reusable package-level errors safe across requests.
 func (e *HTTPError) With(key string, value any) *HTTPError {
-	if e.Details == nil {
-		e.Details = map[string]any{}
+	if e == nil {
+		return nil
 	}
-	e.Details[key] = value
-	return e
+	clone := *e
+	clone.Details = make(map[string]any, len(e.Details)+1)
+	for existingKey, existingValue := range e.Details {
+		clone.Details[existingKey] = existingValue
+	}
+	switch key {
+	case "error", "code", "request_id":
+		return &clone
+	default:
+		clone.Details[key] = value
+		return &clone
+	}
 }
 
 // WithFields attaches a fields map (validation errors).
@@ -130,15 +142,18 @@ func (e *ValidationError) HTTPError() *HTTPError {
 // errorPayload builds the response envelope:
 // {"error": "...", "code": "...", "request_id": "...", ...details}
 func errorPayload(httpErr *HTTPError, requestID string) map[string]any {
-	payload := map[string]any{
-		"error": httpErr.Message,
-		"code":  string(httpErr.Code),
-	}
-	if requestID != "" {
-		payload["request_id"] = requestID
-	}
+	payload := make(map[string]any, len(httpErr.Details)+3)
 	for key, value := range httpErr.Details {
 		payload[key] = value
+	}
+	// System fields are assigned last so even a manually-constructed HTTPError
+	// cannot override the stable envelope contract through Details.
+	payload["error"] = httpErr.Message
+	payload["code"] = string(httpErr.Code)
+	if requestID != "" {
+		payload["request_id"] = requestID
+	} else {
+		delete(payload, "request_id")
 	}
 	return payload
 }

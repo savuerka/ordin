@@ -3,6 +3,8 @@ package framework
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"reflect"
 	"strings"
@@ -107,12 +109,42 @@ func (c *Context) Text(code int, text string) error {
 	return err
 }
 
+// DefaultJSONBodyLimit is the maximum request body accepted by BindJSON.
+const DefaultJSONBodyLimit int64 = 1 << 20 // 1 MiB
+
+// BindJSON decodes exactly one JSON value with a 1 MiB body limit. Use
+// BindJSONLimit for endpoints that intentionally accept a different size.
 func (c *Context) BindJSON(dst any) error {
+	return c.BindJSONLimit(dst, DefaultJSONBodyLimit)
+}
+
+// BindJSONLimit decodes exactly one JSON value and rejects oversized bodies or
+// trailing JSON values. maxBytes must be positive.
+func (c *Context) BindJSONLimit(dst any, maxBytes int64) error {
 	if c.Request.Body == nil {
 		return errors.New("request body is empty")
 	}
-	defer c.Request.Body.Close()
-	return json.NewDecoder(c.Request.Body).Decode(dst)
+	if dst == nil {
+		return errors.New("JSON destination is nil")
+	}
+	if maxBytes <= 0 {
+		return errors.New("JSON body limit must be positive")
+	}
+
+	body := http.MaxBytesReader(c.Writer, c.Request.Body, maxBytes)
+	defer body.Close()
+	decoder := json.NewDecoder(body)
+	if err := decoder.Decode(dst); err != nil {
+		return err
+	}
+	var extra any
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return errors.New("request body must contain a single JSON value")
+		}
+		return fmt.Errorf("decode trailing JSON data: %w", err)
+	}
+	return nil
 }
 
 func excludeJSONFields(data any, fields []string) any {

@@ -15,16 +15,35 @@ import (
 
 // --- in-memory store for tests ---
 
+type failingSessionStore struct {
+	*memoryStore
+	err error
+}
+
+func (s *failingSessionStore) SessionByTokenHash(context.Context, string) (*Session, error) {
+	return nil, s.err
+}
+
+type memoryToken struct {
+	sessionID int64
+	expiresAt time.Time
+}
+
 type memoryStore struct {
 	mu       sync.Mutex
 	users    map[int64]*User
 	sessions map[int64]*Session
+	tokens   map[string]memoryToken
 	nextUID  int64
 	nextSID  int64
 }
 
 func newMemoryStore() *memoryStore {
-	return &memoryStore{users: map[int64]*User{}, sessions: map[int64]*Session{}}
+	return &memoryStore{
+		users:    map[int64]*User{},
+		sessions: map[int64]*Session{},
+		tokens:   map[string]memoryToken{},
+	}
 }
 
 func (s *memoryStore) CreateUser(_ context.Context, user *User) error {
@@ -74,29 +93,41 @@ func (s *memoryStore) CreateSession(_ context.Context, session *Session) error {
 	session.CreatedAt = time.Now()
 	copied := *session
 	s.sessions[session.ID] = &copied
+	s.tokens[session.TokenHash] = memoryToken{sessionID: session.ID, expiresAt: session.ExpiresAt}
 	return nil
 }
 
 func (s *memoryStore) SessionByTokenHash(_ context.Context, tokenHash string) (*Session, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	for _, session := range s.sessions {
-		if session.TokenHash == tokenHash {
-			copied := *session
-			return &copied, nil
-		}
+	token, ok := s.tokens[tokenHash]
+	if !ok || time.Now().After(token.expiresAt) {
+		return nil, ErrSessionNotFound
 	}
-	return nil, ErrSessionNotFound
+	session, ok := s.sessions[token.sessionID]
+	if !ok {
+		return nil, ErrSessionNotFound
+	}
+	copied := *session
+	copied.TokenHash = tokenHash
+	return &copied, nil
 }
 
-func (s *memoryStore) UpdateSessionToken(_ context.Context, id int64, tokenHash string, expiresAt time.Time) error {
+func (s *memoryStore) RotateSessionToken(_ context.Context, id int64, oldTokenHash, newTokenHash string, expiresAt time.Time, gracePeriod time.Duration) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	session, ok := s.sessions[id]
 	if !ok {
 		return ErrSessionNotFound
 	}
-	session.TokenHash = tokenHash
+	old, ok := s.tokens[oldTokenHash]
+	if !ok || old.sessionID != id {
+		return ErrSessionNotFound
+	}
+	old.expiresAt = time.Now().Add(gracePeriod)
+	s.tokens[oldTokenHash] = old
+	s.tokens[newTokenHash] = memoryToken{sessionID: id, expiresAt: expiresAt}
+	session.TokenHash = newTokenHash
 	session.ExpiresAt = expiresAt
 	return nil
 }
@@ -105,6 +136,11 @@ func (s *memoryStore) DeleteSession(_ context.Context, id int64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.sessions, id)
+	for hash, token := range s.tokens {
+		if token.sessionID == id {
+			delete(s.tokens, hash)
+		}
+	}
 	return nil
 }
 
@@ -114,6 +150,11 @@ func (s *memoryStore) DeleteExpiredSessions(_ context.Context, now time.Time) er
 	for id, session := range s.sessions {
 		if now.After(session.ExpiresAt) {
 			delete(s.sessions, id)
+			for hash, token := range s.tokens {
+				if token.sessionID == id {
+					delete(s.tokens, hash)
+				}
+			}
 		}
 	}
 	return nil
@@ -238,14 +279,15 @@ func TestRegisterLoginMeLogout(t *testing.T) {
 		t.Fatalf("unexpected me payload: %s", rec.Body.String())
 	}
 
-	// Token rotated: the response carries a NEW cookie, the old token is dead.
+	// Token rotated: the response carries a NEW cookie. The old token remains
+	// valid briefly so concurrent browser requests do not invalidate each other.
 	rotated := sessionCookie(t, rec)
 	if rotated.Value == cookie.Value {
 		t.Fatal("session token must rotate on every authenticated request")
 	}
 	rec = doRequest(t, app, http.MethodGet, "/me", "", cookie)
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("old token must be invalid after rotation, got %d", rec.Code)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("old token must remain valid during grace period, got %d", rec.Code)
 	}
 
 	// Logout invalidates the rotated session.
@@ -256,6 +298,55 @@ func TestRegisterLoginMeLogout(t *testing.T) {
 	rec = doRequest(t, app, http.MethodGet, "/me", "", rotated)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("after logout expected 401, got %d", rec.Code)
+	}
+}
+
+func TestConcurrentRequestsSurviveTokenRotation(t *testing.T) {
+	store := newMemoryStore()
+	manager := NewManager(store, WithTokenGracePeriod(time.Minute))
+	if _, err := manager.Register(context.Background(), "parallel@test.com", "parallel", "password123"); err != nil {
+		t.Fatal(err)
+	}
+	app := framework.New(framework.WithService(ServiceKey, manager))
+	app.Post("/login", LoginHandler)
+	app.Get("/me", func(c *framework.Context) error { return c.OK(CurrentUser(c)) }, Required())
+
+	login := doRequest(t, app, http.MethodPost, "/login", `{"email":"parallel@test.com","password":"password123"}`)
+	cookie := sessionCookie(t, login)
+
+	const requests = 8
+	codes := make(chan int, requests)
+	var wg sync.WaitGroup
+	for range requests {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rec := doRequest(t, app, http.MethodGet, "/me", "", cookie)
+			codes <- rec.Code
+		}()
+	}
+	wg.Wait()
+	close(codes)
+	for code := range codes {
+		if code != http.StatusOK {
+			t.Fatalf("concurrent request failed during rotation: %d", code)
+		}
+	}
+}
+
+func TestRequiredReturnsInternalErrorOnStoreFailure(t *testing.T) {
+	store := &failingSessionStore{memoryStore: newMemoryStore(), err: errors.New("database unavailable")}
+	app := testApp(store)
+	app.Get("/private", func(c *framework.Context) error {
+		return c.OK("secret")
+	}, Required())
+
+	rec := doRequest(t, app, http.MethodGet, "/private", "", &http.Cookie{Name: "ordin_session", Value: "token"})
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("backend failure must be 500, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "database unavailable") {
+		t.Fatalf("backend error leaked: %s", rec.Body.String())
 	}
 }
 

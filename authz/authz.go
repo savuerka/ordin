@@ -7,7 +7,7 @@
 // allowed group:
 //
 //	policy := authz.New("view-document").
-//	    Allow(authz.Public()).
+//	    Allow(authz.Public("documents", "is_public")).
 //	    Allow(authz.Owner("documents", "owner_id")).
 //	    Allow(authz.Member("document_members", "document_id", "user_id")).
 //	    Allow(authz.GroupMember("document_groups", "document_id", "group_id"))
@@ -28,23 +28,62 @@ import (
 // Condition is one access rule of a policy. SQL conditions receive the
 // resource id as $1 and the user id as $2.
 type Condition interface {
-	// public reports whether the condition allows anonymous access.
+	// public reports whether anonymous users may satisfy this condition.
 	public() bool
+	// unconditional reports whether the condition allows every request without
+	// a database check.
+	unconditional() bool
 	// sql returns a SELECT-fragment yielding at least one row on access,
 	// or "" for non-SQL conditions.
 	sql() (string, error)
 }
 
-type publicCondition struct{}
-
-func (publicCondition) public() bool { return true }
-func (publicCondition) sql() (string, error) {
-	return "", nil
+type publicCondition struct {
+	table        string
+	idColumn     string
+	publicColumn string
+	err          error
 }
 
-// Public allows everyone, including anonymous requests.
-func Public() Condition {
-	return publicCondition{}
+func (publicCondition) public() bool        { return true }
+func (publicCondition) unconditional() bool { return false }
+func (c publicCondition) sql() (string, error) {
+	if c.err != nil {
+		return "", c.err
+	}
+	if err := checkIdentifiers(c.table, c.idColumn, c.publicColumn); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("SELECT 1 FROM %s WHERE %s = $1 AND %s = TRUE", c.table, c.idColumn, c.publicColumn), nil
+}
+
+// Public allows access only when the resource row is marked public. Accepted
+// forms are Public(table, publicColumn) (resource id column defaults to "id")
+// and Public(table, idColumn, publicColumn).
+//
+// Public() without arguments used to allow every resource and was unsafe. It
+// now produces a policy configuration error. Use Everyone() when unconditional
+// public access is explicitly intended.
+func Public(parts ...string) Condition {
+	switch len(parts) {
+	case 2:
+		return publicCondition{table: parts[0], idColumn: "id", publicColumn: parts[1]}
+	case 3:
+		return publicCondition{table: parts[0], idColumn: parts[1], publicColumn: parts[2]}
+	default:
+		return publicCondition{err: errors.New("Public requires table and public column; use Everyone for unconditional access")}
+	}
+}
+
+type everyoneCondition struct{}
+
+func (everyoneCondition) public() bool         { return true }
+func (everyoneCondition) unconditional() bool  { return true }
+func (everyoneCondition) sql() (string, error) { return "", nil }
+
+// Everyone explicitly allows every request without a database check.
+func Everyone() Condition {
+	return everyoneCondition{}
 }
 
 // Owner allows the owner of the resource row:
@@ -97,7 +136,8 @@ func GroupMemberVia(accessTable, resourceColumn, groupColumn, membershipTable, m
 
 type sqlCondition func() (string, error)
 
-func (sqlCondition) public() bool { return false }
+func (sqlCondition) public() bool        { return false }
+func (sqlCondition) unconditional() bool { return false }
 func (c sqlCondition) sql() (string, error) {
 	return c()
 }
@@ -126,10 +166,22 @@ func (p *Policy) Name() string {
 	return p.name
 }
 
-// IsPublic reports whether the policy allows anonymous access.
+// IsPublic reports whether the policy has a condition that an anonymous user
+// may satisfy. It does not imply unconditional access: Public(...) still
+// checks the resource row in the database.
 func (p *Policy) IsPublic() bool {
 	for _, condition := range p.conditions {
 		if condition.public() {
+			return true
+		}
+	}
+	return false
+}
+
+// IsUnconditional reports whether the policy contains Everyone().
+func (p *Policy) IsUnconditional() bool {
+	for _, condition := range p.conditions {
+		if condition.unconditional() {
 			return true
 		}
 	}
@@ -174,8 +226,9 @@ func WithParamName(name string) RequireOption {
 
 // Require returns a middleware enforcing the policy for the resource id taken
 // from the route parameter. All conditions are checked with a single SQL
-// query. Anonymous requests pass only when the policy includes Public();
-// otherwise they get 401. Authenticated users without access get 403.
+// query. Anonymous requests may proceed only when the policy includes a
+// Public(...) resource condition or Everyone(); otherwise they get 401.
+// Authenticated users without access get 403.
 func Require(db *framework.DB, policy *Policy, options ...RequireOption) framework.Middleware {
 	cfg := requireConfig{paramName: "id"}
 	for _, option := range options {
@@ -184,45 +237,46 @@ func Require(db *framework.DB, policy *Policy, options ...RequireOption) framewo
 		}
 	}
 
+	var query string
+	var compileErr error
+	if policy != nil && !policy.IsUnconditional() {
+		query, compileErr = policy.buildQuery()
+	}
+
 	return func(next framework.HandlerFunc) framework.HandlerFunc {
 		return func(c *framework.Context) error {
 			if policy == nil {
 				return c.Error(framework.Internal(errors.New("authz policy is not configured")))
 			}
+			if compileErr != nil {
+				return c.Error(framework.Internal(compileErr))
+			}
 
 			user := auth.CurrentUser(c)
-
-			// Anonymous access: only when the policy is public.
-			if user == nil {
-				if policy.IsPublic() {
-					return next(c)
-				}
+			if user == nil && !policy.IsPublic() {
 				return c.Unauthorized("authentication required")
 			}
-
-			// Public policies short-circuit without a database round trip.
-			if policy.IsPublic() {
+			if policy.IsUnconditional() {
 				return next(c)
 			}
-
 			if db == nil {
 				return c.Error(framework.Internal(errors.New("authz database is not configured")))
 			}
+
 			resourceID := c.Param(cfg.paramName)
 			if resourceID == "" {
 				return c.Error(framework.Internal(fmt.Errorf("authz: route parameter %q is missing", cfg.paramName)))
-			}
-
-			query, err := policy.buildQuery()
-			if err != nil {
-				return err
 			}
 			if query == "" {
 				return c.Forbidden("access denied")
 			}
 
+			var userID any
+			if user != nil {
+				userID = user.ID
+			}
 			var allowed bool
-			if err := db.SQL().QueryRowContext(c.Ctx(), query, resourceID, user.ID).Scan(&allowed); err != nil {
+			if err := db.SQL().QueryRowContext(c.Ctx(), query, resourceID, userID).Scan(&allowed); err != nil {
 				return fmt.Errorf("authz: policy %q check failed: %w", policy.Name(), err)
 			}
 			if !allowed {

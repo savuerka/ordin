@@ -20,7 +20,7 @@ func integrationManager(t *testing.T) *Manager {
 	}
 	t.Cleanup(func() { db.Close() })
 
-	if _, err := db.SQL().Exec(`DROP TABLE IF EXISTS sessions; DROP TABLE IF EXISTS users`); err != nil {
+	if _, err := db.SQL().Exec(`DROP TABLE IF EXISTS session_tokens; DROP TABLE IF EXISTS sessions; DROP TABLE IF EXISTS users`); err != nil {
 		t.Fatal(err)
 	}
 	if err := Migrate(db); err != nil {

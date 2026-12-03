@@ -2,12 +2,24 @@
 package ratelimit
 
 import (
+	"errors"
 	"fmt"
+	"log/slog"
+	"net"
 	"strings"
 	"time"
 
+	redis "github.com/redis/go-redis/v9"
 	"github.com/savuerka/ordin/framework"
 )
+
+var fixedWindowScript = redis.NewScript(`
+local current = redis.call('INCR', KEYS[1])
+if current == 1 then
+  redis.call('PEXPIRE', KEYS[1], ARGV[1])
+end
+return current
+`)
 
 // Limiter counts hits in fixed windows stored in Redis.
 type Limiter struct {
@@ -27,40 +39,62 @@ func (l *Limiter) WithPrefix(prefix string) *Limiter {
 }
 
 // Allow registers one hit for the key and reports whether it is within the
-// limit of n hits per window. The counter is atomic (INCR + EXPIRE).
+// limit of n hits per window. INCR and PEXPIRE run atomically in Redis through
+// a Lua script, so a process crash cannot leave a permanent counter key.
 func (l *Limiter) Allow(ctx *framework.Context, key string, n int, window time.Duration) (bool, error) {
-	if l == nil || l.redis == nil {
-		return true, fmt.Errorf("ratelimit: redis is not configured")
+	if l == nil || l.redis == nil || l.redis.Client() == nil {
+		return false, errors.New("ratelimit: redis is not configured")
+	}
+	if n <= 0 {
+		return false, errors.New("ratelimit: limit must be positive")
+	}
+	if window <= 0 {
+		return false, errors.New("ratelimit: window must be positive")
 	}
 
 	now := time.Now()
-	windowStart := now.Truncate(window).Unix()
+	windowStart := now.Truncate(window).UnixNano()
 	redisKey := fmt.Sprintf("%s%s:%d", l.prefix, key, windowStart)
-
-	client := l.redis.Client()
-	count, err := client.Incr(ctx.Ctx(), redisKey).Result()
+	count, err := fixedWindowScript.Run(ctx.Ctx(), l.redis.Client(), []string{redisKey}, window.Milliseconds()).Int64()
 	if err != nil {
 		return false, err
-	}
-	if count == 1 {
-		_ = client.Expire(ctx.Ctx(), redisKey, window).Err()
 	}
 	return count <= int64(n), nil
 }
 
+// IPOptions configures the PerIP middleware.
+type IPOptions struct {
+	TrustProxyHeaders bool
+}
+
+// IPOption updates IPOptions.
+type IPOption func(*IPOptions)
+
+// TrustProxyHeaders makes PerIP use the first X-Forwarded-For value. Enable it
+// only when the application is behind a trusted reverse proxy that overwrites
+// this header; otherwise clients can spoof their IP address.
+func TrustProxyHeaders() IPOption {
+	return func(options *IPOptions) {
+		options.TrustProxyHeaders = true
+	}
+}
+
 // PerIP returns a middleware limiting each client IP to n requests per window.
-// Exceeding requests get 429 with a Retry-After header. Typical use is
-// protecting credential endpoints:
-//
-//	app.Post("/login", auth.LoginHandler, ratelimit.PerIP(redis, 5, time.Minute))
-func PerIP(redis *framework.RedisCache, n int, window time.Duration) framework.Middleware {
-	limiter := New(redis)
+// Exceeding requests get 429 with a Retry-After header. Redis failures fail
+// open to preserve application availability and are logged through slog.
+func PerIP(redisCache *framework.RedisCache, n int, window time.Duration, options ...IPOption) framework.Middleware {
+	cfg := IPOptions{}
+	for _, option := range options {
+		if option != nil {
+			option(&cfg)
+		}
+	}
+	limiter := New(redisCache)
 	return func(next framework.HandlerFunc) framework.HandlerFunc {
 		return func(c *framework.Context) error {
-			allowed, err := limiter.Allow(c, "ip:"+clientIP(c), n, window)
+			allowed, err := limiter.Allow(c, "ip:"+clientIP(c, cfg.TrustProxyHeaders), n, window)
 			if err != nil {
-				// Fail open: a broken rate limiter must not take the app down,
-				// but the error is surfaced to the error handler in debug.
+				slog.Warn("rate limiter unavailable; request allowed", "error", err, "path", c.Request.URL.Path)
 				return next(c)
 			}
 			if !allowed {
@@ -72,15 +106,17 @@ func PerIP(redis *framework.RedisCache, n int, window time.Duration) framework.M
 	}
 }
 
-func clientIP(c *framework.Context) string {
-	if forwarded := c.Request.Header.Get("X-Forwarded-For"); forwarded != "" {
-		if first, _, ok := strings.Cut(forwarded, ","); ok {
-			return strings.TrimSpace(first)
+func clientIP(c *framework.Context, trustProxyHeaders bool) string {
+	if trustProxyHeaders {
+		if forwarded := c.Request.Header.Get("X-Forwarded-For"); forwarded != "" {
+			first, _, _ := strings.Cut(forwarded, ",")
+			if first = strings.TrimSpace(first); first != "" {
+				return first
+			}
 		}
 	}
-	host := c.Request.RemoteAddr
-	if idx := strings.LastIndex(host, ":"); idx > 0 {
-		return host[:idx]
+	if host, _, err := net.SplitHostPort(c.Request.RemoteAddr); err == nil {
+		return host
 	}
-	return host
+	return c.Request.RemoteAddr
 }

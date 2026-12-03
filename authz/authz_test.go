@@ -35,19 +35,39 @@ func TestBuildQuerySingleUnion(t *testing.T) {
 }
 
 func TestPublicPolicy(t *testing.T) {
-	policy := New("view").Allow(Public()).Allow(Owner("documents", "owner_id"))
+	policy := New("view").Allow(Public("documents", "is_public")).Allow(Owner("documents", "owner_id"))
 	if !policy.IsPublic() {
-		t.Fatal("policy with Public() must be public")
+		t.Fatal("policy with Public(...) must permit anonymous evaluation")
+	}
+	if policy.IsUnconditional() {
+		t.Fatal("resource Public(...) must still require a database check")
 	}
 	if New("x").Allow(Owner("documents", "owner_id")).IsPublic() {
-		t.Fatal("policy without Public() must not be public")
+		t.Fatal("policy without Public(...) must not be public")
 	}
 }
 
-func TestPublicOnlyPolicyHasNoSQL(t *testing.T) {
-	query, err := New("view").Allow(Public()).buildQuery()
-	if err != nil || query != "" {
-		t.Fatalf("public-only policy needs no SQL: %q %v", query, err)
+func TestPublicConditionProducesSQL(t *testing.T) {
+	query, err := New("view").Allow(Public("documents", "is_public")).buildQuery()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "SELECT 1 FROM documents WHERE id = $1 AND is_public = TRUE"
+	if !strings.Contains(query, want) {
+		t.Fatalf("public resource condition missing from query: %s", query)
+	}
+}
+
+func TestPublicWithoutResourceIsRejected(t *testing.T) {
+	if _, err := New("unsafe").Allow(Public()).buildQuery(); err == nil {
+		t.Fatal("Public() without a resource must fail closed")
+	}
+}
+
+func TestEveryoneIsExplicitlyUnconditional(t *testing.T) {
+	policy := New("open").Allow(Everyone())
+	if !policy.IsPublic() || !policy.IsUnconditional() {
+		t.Fatal("Everyone() must explicitly allow all requests")
 	}
 }
 

@@ -143,6 +143,9 @@ func Recover() Middleware {
 		return func(c *Context) (err error) {
 			defer func() {
 				if r := recover(); r != nil {
+					if r == http.ErrAbortHandler {
+						panic(r)
+					}
 					attrs := []any{
 						"panic", fmt.Sprint(r),
 						"method", c.Request.Method,
@@ -153,7 +156,7 @@ func Recover() Middleware {
 						attrs = append(attrs, "request_id", id)
 					}
 					slog.Error("panic recovered", attrs...)
-					err = c.respondError(Internal(fmt.Errorf("panic: %v", r)))
+					err = c.respondError(Public("internal server error", CodeInternal))
 				}
 			}()
 			return next(c)

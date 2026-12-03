@@ -17,7 +17,7 @@ import (
 func setupAuthzFixture(t *testing.T, db *framework.DB) {
 	t.Helper()
 	_, err := db.SQL().Exec(`
-		DROP TABLE IF EXISTS document_groups, document_members, documents, group_members, groups, sessions, users;
+		DROP TABLE IF EXISTS document_groups, document_members, documents, group_members, groups, session_tokens, sessions, users;
 		CREATE TABLE users (
 			id BIGSERIAL PRIMARY KEY, email TEXT NOT NULL UNIQUE, username TEXT NOT NULL DEFAULT '',
 			password_hash TEXT NOT NULL, is_active BOOLEAN NOT NULL DEFAULT TRUE,
@@ -27,6 +27,10 @@ func setupAuthzFixture(t *testing.T, db *framework.DB) {
 			token_hash TEXT NOT NULL UNIQUE, expires_at TIMESTAMPTZ NOT NULL,
 			created_at TIMESTAMPTZ NOT NULL DEFAULT now(), ip TEXT NOT NULL DEFAULT '',
 			user_agent TEXT NOT NULL DEFAULT '');
+		CREATE TABLE session_tokens (
+			session_id BIGINT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+			token_hash TEXT NOT NULL UNIQUE, expires_at TIMESTAMPTZ NOT NULL,
+			created_at TIMESTAMPTZ NOT NULL DEFAULT now());
 		CREATE TABLE documents (id BIGSERIAL PRIMARY KEY, owner_id BIGINT NOT NULL, is_public BOOLEAN NOT NULL DEFAULT FALSE);
 		CREATE TABLE document_members (document_id BIGINT NOT NULL, user_id BIGINT NOT NULL);
 		CREATE TABLE groups (id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL);
@@ -37,9 +41,11 @@ func setupAuthzFixture(t *testing.T, db *framework.DB) {
 			(1, 'alice@test.com', 'alice', 'x'), (2, 'bob@test.com', 'bob', 'x'), (3, 'carol@test.com', 'carol', 'x');
 		SELECT setval('users_id_seq', 3);
 
-		-- doc 1: alice owns it; bob is a member; group 10 (carol) has access
-		INSERT INTO documents (id, owner_id, is_public) VALUES (1, 1, FALSE), (2, 2, FALSE);
-		SELECT setval('documents_id_seq', 2);
+		-- doc 1: alice owns it; bob is a member; group 10 (carol) has access.
+		-- doc 3 is explicitly public; docs 1 and 2 are private.
+		INSERT INTO documents (id, owner_id, is_public) VALUES
+			(1, 1, FALSE), (2, 2, FALSE), (3, 2, TRUE);
+		SELECT setval('documents_id_seq', 3);
 		INSERT INTO document_members (document_id, user_id) VALUES (1, 2);
 		INSERT INTO groups (id, name) VALUES (10, 'editors');
 		SELECT setval('groups_id_seq', 10);
@@ -144,16 +150,19 @@ func TestIntegrationPolicyBranches(t *testing.T) {
 		t.Errorf("anonymous: expected 401, got %d", code)
 	}
 
-	// Branch 4: public policy lets anonymous through.
+	// Branch 4: only a resource row marked is_public lets anonymous through.
 	publicPolicy := New("view-public").
-		Allow(Public()).
+		Allow(Public("documents", "is_public")).
 		Allow(Owner("documents", "owner_id"))
 	app.Get("/public/{id}", func(c *framework.Context) error {
 		return c.Text(200, "ok")
 	}, auth.Optional(), Require(db, publicPolicy))
 
-	if code := get("/public/1", &anon); code != http.StatusOK {
+	if code := get("/public/3", &anon); code != http.StatusOK {
 		t.Errorf("public anonymous: expected 200, got %d", code)
+	}
+	if code := get("/public/1", &anon); code != http.StatusForbidden {
+		t.Errorf("private anonymous: expected 403, got %d", code)
 	}
 }
 

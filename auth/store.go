@@ -19,7 +19,7 @@ type Store interface {
 	UserByID(ctx context.Context, id int64) (*User, error)
 	CreateSession(ctx context.Context, session *Session) error
 	SessionByTokenHash(ctx context.Context, tokenHash string) (*Session, error)
-	UpdateSessionToken(ctx context.Context, id int64, tokenHash string, expiresAt time.Time) error
+	RotateSessionToken(ctx context.Context, id int64, oldTokenHash, newTokenHash string, expiresAt time.Time, gracePeriod time.Duration) error
 	DeleteSession(ctx context.Context, id int64) error
 	// DeleteExpiredSessions removes stale sessions; call it from a scheduler.
 	DeleteExpiredSessions(ctx context.Context, now time.Time) error
@@ -73,19 +73,34 @@ func (s *PostgresStore) scanUser(ctx context.Context, query string, arg any) (*U
 }
 
 func (s *PostgresStore) CreateSession(ctx context.Context, session *Session) error {
-	return s.db.SQL().QueryRowContext(ctx,
+	tx, err := s.db.SQL().BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := tx.QueryRowContext(ctx,
 		`INSERT INTO sessions (user_id, token_hash, expires_at, ip, user_agent)
 		 VALUES ($1, $2, $3, $4, $5)
 		 RETURNING id, created_at`,
 		session.UserID, session.TokenHash, session.ExpiresAt, session.IP, session.UserAgent,
-	).Scan(&session.ID, &session.CreatedAt)
+	).Scan(&session.ID, &session.CreatedAt); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO session_tokens (session_id, token_hash, expires_at) VALUES ($1, $2, $3)`,
+		session.ID, session.TokenHash, session.ExpiresAt); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *PostgresStore) SessionByTokenHash(ctx context.Context, tokenHash string) (*Session, error) {
 	var session Session
 	err := s.db.SQL().QueryRowContext(ctx,
-		`SELECT id, user_id, token_hash, expires_at, created_at, ip, user_agent
-		 FROM sessions WHERE token_hash = $1`, tokenHash,
+		`SELECT s.id, s.user_id, t.token_hash, s.expires_at, s.created_at, s.ip, s.user_agent
+		 FROM session_tokens t
+		 JOIN sessions s ON s.id = t.session_id
+		 WHERE t.token_hash = $1 AND t.expires_at > now() AND s.expires_at > now()`, tokenHash,
 	).Scan(&session.ID, &session.UserID, &session.TokenHash, &session.ExpiresAt,
 		&session.CreatedAt, &session.IP, &session.UserAgent)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -97,11 +112,37 @@ func (s *PostgresStore) SessionByTokenHash(ctx context.Context, tokenHash string
 	return &session, nil
 }
 
-func (s *PostgresStore) UpdateSessionToken(ctx context.Context, id int64, tokenHash string, expiresAt time.Time) error {
-	_, err := s.db.SQL().ExecContext(ctx,
-		`UPDATE sessions SET token_hash = $1, expires_at = $2 WHERE id = $3`,
-		tokenHash, expiresAt, id)
-	return err
+func (s *PostgresStore) RotateSessionToken(ctx context.Context, id int64, oldTokenHash, newTokenHash string, expiresAt time.Time, gracePeriod time.Duration) error {
+	tx, err := s.db.SQL().BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	result, err := tx.ExecContext(ctx,
+		`UPDATE session_tokens
+		 SET expires_at = LEAST(expires_at, now() + ($1 * interval '1 millisecond'))
+		 WHERE session_id = $2 AND token_hash = $3`,
+		gracePeriod.Milliseconds(), id, oldTokenHash)
+	if err != nil {
+		return err
+	}
+	if affected, err := result.RowsAffected(); err != nil {
+		return err
+	} else if affected == 0 {
+		return ErrSessionNotFound
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO session_tokens (session_id, token_hash, expires_at) VALUES ($1, $2, $3)`,
+		id, newTokenHash, expiresAt); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE sessions SET token_hash = $1, expires_at = GREATEST(expires_at, $2) WHERE id = $3`,
+		newTokenHash, expiresAt, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *PostgresStore) DeleteSession(ctx context.Context, id int64) error {

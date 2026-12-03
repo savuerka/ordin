@@ -151,14 +151,25 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 
 	if len(allowed) > 0 {
-		w.Header().Set("Allow", strings.Join(allowed, ", "))
-		ctx := newContext(tracked, req, nil, r.config)
-		_ = ctx.respondError(Public("method not allowed", CodeMethodNotAllowed))
+		tracked.Header().Set("Allow", strings.Join(allowed, ", "))
+		r.serveFallback(tracked, req, Public("method not allowed", CodeMethodNotAllowed))
 		return
 	}
 
-	ctx := newContext(tracked, req, nil, r.config)
-	_ = ctx.respondError(Public("not found", CodeNotFound))
+	r.serveFallback(tracked, req, Public("not found", CodeNotFound))
+}
+
+// serveFallback runs global middleware for framework-generated responses such
+// as 404 and 405. This keeps request ids, logging, security headers and CORS
+// consistent even when no route handler matched.
+func (r *Router) serveFallback(w *statusResponseWriter, req *http.Request, responseErr *HTTPError) {
+	ctx := newContext(w, req, nil, r.config)
+	handler := chain(func(c *Context) error {
+		return c.respondError(responseErr)
+	}, r.middlewares...)
+	if err := handler(ctx); err != nil {
+		r.handleError(ctx, w, err)
+	}
 }
 
 // handleError normalizes a handler error and writes the error envelope

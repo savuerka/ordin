@@ -1,0 +1,73 @@
+site_name: ORDIN
+site_description: Laravel-like web framework for Go
+site_url: https://savuerka.github.io/ordin/
+repo_url: https://github.com/savuerka/ordin
+repo_name: savuerka/ordin
+edit_uri: edit/main/docs/
+copyright: MIT License
+
+theme:
+  name: material
+  language: ru
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - content.code.copy
+    - content.action.edit
+    - search.suggest
+    - search.highlight
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: blue
+      toggle:
+        icon: material/brightness-7
+        name: Тёмная тема
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: blue
+      toggle:
+        icon: material/brightness-4
+        name: Светлая тема
+
+nav:
+  - Главная: index.md
+  - Начало работы: getting-started.md
+  - HTTP:
+      - Роутинг и Context: http/routing.md
+      - Middleware: http/middleware.md
+      - Ошибки: http/errors.md
+  - Данные:
+      - PostgreSQL и Query Builder: data/database.md
+      - Миграции: data/migrations.md
+      - Redis: data/redis.md
+  - Безопасность:
+      - Auth и сессии: security/auth.md
+      - Authz-политики: security/authz.md
+      - CSRF, rate limit, заголовки: security/hardening.md
+  - Интеграции:
+      - S3 Storage: integrations/storage.md
+      - RabbitMQ, SFTP и pipelines: integrations/services.md
+  - Эксплуатация: operations.md
+  - Миграция версий: migration.md
+  - API Reference: api.md
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.snippets
+  - pymdownx.superfences
+
+plugins:
+  - search

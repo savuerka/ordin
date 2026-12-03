@@ -3,8 +3,11 @@ package framework
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"reflect"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -23,6 +26,7 @@ func ConnectPostgres(dsn string) (*DB, error) {
 		return nil, err
 	}
 	if err := db.Ping(); err != nil {
+		_ = db.Close()
 		return nil, err
 	}
 	return &DB{sql: db, dsn: dsn}, nil
@@ -48,15 +52,20 @@ func (db *DB) Exec(ctx context.Context, query string, args ...any) (sql.Result, 
 	return db.sql.ExecContext(ctx, query, args...)
 }
 
+// ErrUnsafeMutation is returned when Update or Delete is called without a
+// WHERE clause. Call AllowAll explicitly for an intentional full-table change.
+var ErrUnsafeMutation = errors.New("unsafe mutation without WHERE; call AllowAll to confirm")
+
 type QueryBuilder struct {
-	db      *sql.DB
-	table   string
-	selects []string
-	wheres  []string
-	orders  []string
-	args    []any
-	limit   int
-	offset  int
+	db       *sql.DB
+	table    string
+	selects  []string
+	wheres   []string
+	orders   []string
+	args     []any
+	limit    int
+	offset   int
+	allowAll bool
 }
 
 func (q *QueryBuilder) Select(cols ...string) *QueryBuilder {
@@ -85,7 +94,16 @@ func (q *QueryBuilder) Offset(n int) *QueryBuilder {
 	return q
 }
 
+// AllowAll explicitly permits Update or Delete without a WHERE clause.
+func (q *QueryBuilder) AllowAll() *QueryBuilder {
+	q.allowAll = true
+	return q
+}
+
 func (q *QueryBuilder) Get(ctx context.Context, dst any) error {
+	if err := validateSQLIdentifier(q.table); err != nil {
+		return err
+	}
 	query, args := q.buildSelect()
 	rows, err := q.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -99,6 +117,9 @@ func (q *QueryBuilder) Get(ctx context.Context, dst any) error {
 // Like every builder method it mutates the builder: after First the limit
 // stays 1, so do not reuse the builder for other queries.
 func (q *QueryBuilder) First(ctx context.Context, dst any) error {
+	if err := validateSQLIdentifier(q.table); err != nil {
+		return err
+	}
 	q.limit = 1
 	query, args := q.buildSelect()
 	rows, err := q.db.QueryContext(ctx, query, args...)
@@ -116,22 +137,50 @@ func (q *QueryBuilder) First(ctx context.Context, dst any) error {
 }
 
 func (q *QueryBuilder) Insert(ctx context.Context, model any) error {
-	cols, vals := columnsAndValues(model)
+	if err := validateSQLIdentifier(q.table); err != nil {
+		return err
+	}
+	cols, vals, err := columnsAndValues(model)
+	if err != nil {
+		return err
+	}
+	if len(cols) == 0 {
+		return errors.New("insert model has no database columns")
+	}
 	placeholders := make([]string, len(cols))
 	for i := range cols {
 		placeholders[i] = fmt.Sprintf("$%d", i+1)
 	}
 	query := fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)", q.table, strings.Join(cols, ", "), strings.Join(placeholders, ", "))
-	_, err := q.db.ExecContext(ctx, query, vals...)
+	_, err = q.db.ExecContext(ctx, query, vals...)
 	return err
 }
 
 func (q *QueryBuilder) Update(ctx context.Context, values map[string]any) error {
+	if err := validateSQLIdentifier(q.table); err != nil {
+		return err
+	}
+	if len(q.wheres) == 0 && !q.allowAll {
+		return ErrUnsafeMutation
+	}
+	if len(values) == 0 {
+		return errors.New("update values are empty")
+	}
+
+	columns := make([]string, 0, len(values))
+	for col := range values {
+		if err := validateSQLIdentifier(col); err != nil {
+			return err
+		}
+		columns = append(columns, col)
+	}
+	sort.Strings(columns)
+
 	sets := make([]string, 0, len(values))
 	args := make([]any, 0, len(values)+len(q.args))
-	for col, val := range values {
+	for _, col := range columns {
 		sets = append(sets, fmt.Sprintf("%s = ?", col))
-		args = append(args, val)
+		args = append(args, values[col])
 	}
 
 	query := fmt.Sprintf("UPDATE %s SET %s", q.table, strings.Join(sets, ", "))
@@ -145,6 +194,12 @@ func (q *QueryBuilder) Update(ctx context.Context, values map[string]any) error 
 }
 
 func (q *QueryBuilder) Delete(ctx context.Context) error {
+	if err := validateSQLIdentifier(q.table); err != nil {
+		return err
+	}
+	if len(q.wheres) == 0 && !q.allowAll {
+		return ErrUnsafeMutation
+	}
 	query := fmt.Sprintf("DELETE FROM %s", q.table)
 	if len(q.wheres) > 0 {
 		query += " WHERE " + strings.Join(q.wheres, " AND ")
@@ -175,19 +230,37 @@ func (q *QueryBuilder) buildSelect() (string, []any) {
 	return bindPlaceholders(query), q.args
 }
 
-func columnsAndValues(model any) ([]string, []any) {
-	v := reflect.Indirect(reflect.ValueOf(model))
-	t := v.Type()
-	cols := []string{}
-	vals := []any{}
+func columnsAndValues(model any) ([]string, []any, error) {
+	v := reflect.ValueOf(model)
+	if !v.IsValid() {
+		return nil, nil, errors.New("insert model is nil")
+	}
+	for v.Kind() == reflect.Pointer {
+		if v.IsNil() {
+			return nil, nil, errors.New("insert model is a nil pointer")
+		}
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.Struct {
+		return nil, nil, fmt.Errorf("insert model must be a struct, got %T", model)
+	}
 
+	t := v.Type()
+	cols := make([]string, 0, t.NumField())
+	vals := make([]any, 0, t.NumField())
 	for i := 0; i < t.NumField(); i++ {
 		f := t.Field(i)
 		col, options := parseDBTag(f.Tag.Get("db"))
 		if col == "" || col == "-" {
 			continue
 		}
+		if err := validateSQLIdentifier(col); err != nil {
+			return nil, nil, err
+		}
 		fieldValue := v.Field(i)
+		if !fieldValue.CanInterface() {
+			continue
+		}
 		if options["omitempty"] && fieldValue.IsZero() {
 			continue
 		}
@@ -195,7 +268,7 @@ func columnsAndValues(model any) ([]string, []any) {
 		vals = append(vals, fieldValue.Interface())
 	}
 
-	return cols, vals
+	return cols, vals, nil
 }
 
 func parseDBTag(tag string) (string, map[string]bool) {
@@ -397,9 +470,18 @@ func assignScannedValue(field reflect.Value, value any) error {
 	return fmt.Errorf("cannot assign database value %T to %s", value, field.Type())
 }
 
+var sqlIdentifierPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$`)
+
+func validateSQLIdentifier(identifier string) error {
+	if !sqlIdentifierPattern.MatchString(identifier) {
+		return fmt.Errorf("invalid SQL identifier %q", identifier)
+	}
+	return nil
+}
+
 // bindPlaceholders rewrites ? placeholders into PostgreSQL $N form.
-// Question marks inside single-quoted strings, double-quoted identifiers,
-// line comments and dollar-quoted blocks are left untouched.
+// Question marks inside quoted strings/identifiers, comments and
+// dollar-quoted blocks are left untouched.
 func bindPlaceholders(query string) string {
 	var b strings.Builder
 	n := 1
@@ -421,11 +503,16 @@ func bindPlaceholders(query string) string {
 				}
 			}
 		case '"':
-			// Copy the whole quoted identifier.
+			// Copy the whole quoted identifier, honoring "" escapes.
 			b.WriteByte(ch)
 			for i++; i < len(query); i++ {
 				b.WriteByte(query[i])
 				if query[i] == '"' {
+					if i+1 < len(query) && query[i+1] == '"' {
+						b.WriteByte(query[i+1])
+						i++
+						continue
+					}
 					break
 				}
 			}
@@ -441,6 +528,34 @@ func bindPlaceholders(query string) string {
 				continue
 			}
 			b.WriteByte(ch)
+		case '/':
+			if i+1 < len(query) && query[i+1] == '*' {
+				end := strings.Index(query[i+2:], "*/")
+				if end < 0 {
+					b.WriteString(query[i:])
+					return b.String()
+				}
+				end += i + 4
+				b.WriteString(query[i:end])
+				i = end - 1
+				continue
+			}
+			b.WriteByte(ch)
+		case '$':
+			if tag, end, ok := dollarQuoteTag(query, i); ok {
+				b.WriteString(tag)
+				bodyStart := end + 1
+				closeAt := strings.Index(query[bodyStart:], tag)
+				if closeAt < 0 {
+					b.WriteString(query[bodyStart:])
+					return b.String()
+				}
+				closeAt += bodyStart
+				b.WriteString(query[bodyStart : closeAt+len(tag)])
+				i = closeAt + len(tag) - 1
+				continue
+			}
+			b.WriteByte(ch)
 		case '?':
 			b.WriteString(fmt.Sprintf("$%d", n))
 			n++
@@ -449,4 +564,22 @@ func bindPlaceholders(query string) string {
 		}
 	}
 	return b.String()
+}
+
+func dollarQuoteTag(query string, start int) (tag string, end int, ok bool) {
+	if start >= len(query) || query[start] != '$' {
+		return "", 0, false
+	}
+	j := start + 1
+	for j < len(query) {
+		ch := query[j]
+		if ch == '$' {
+			return query[start : j+1], j, true
+		}
+		if !(ch == '_' || ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9') {
+			return "", 0, false
+		}
+		j++
+	}
+	return "", 0, false
 }
