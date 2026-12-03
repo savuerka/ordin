@@ -19,8 +19,11 @@ type App struct {
 	*Router
 	closers         []io.Closer
 	shutdownTimeout time.Duration
+	noRecover       bool
 }
 
+// New creates an App. Panic recovery is enabled by default; disable it with
+// WithoutRecover().
 func New(options ...Option) *App {
 	app := &App{Router: NewRouter(), shutdownTimeout: 10 * time.Second}
 	for _, option := range options {
@@ -28,7 +31,18 @@ func New(options ...Option) *App {
 			option(app)
 		}
 	}
+	if !app.noRecover {
+		// Outermost middleware so it catches panics from everything below.
+		app.Router.middlewares = append([]Middleware{Recover()}, app.Router.middlewares...)
+	}
 	return app
+}
+
+// WithoutRecover disables the default panic recovery middleware.
+func WithoutRecover() Option {
+	return func(app *App) {
+		app.noRecover = true
+	}
 }
 
 // Listen starts the HTTP server with safe timeouts and blocks.
@@ -148,13 +162,13 @@ func WithMiddleware(middlewares ...Middleware) Option {
 	}
 }
 
-// Dev enables a small development preset: panic recovery, request ids,
-// request logging and verbose error responses (internal error text is
-// returned to the client).
+// Dev enables a small development preset: request ids, request logging and
+// verbose error responses (internal error text is returned to the client).
+// Panic recovery is on by default in New().
 func Dev() Option {
 	return func(app *App) {
 		app.Router.config.debug = true
-		app.Use(Recover(), RequestID(), Logger())
+		app.Use(RequestID(), Logger())
 	}
 }
 

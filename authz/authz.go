@@ -18,7 +18,6 @@ package authz
 import (
 	"errors"
 	"fmt"
-	"net/http"
 	"regexp"
 	"strings"
 
@@ -188,7 +187,7 @@ func Require(db *framework.DB, policy *Policy, options ...RequireOption) framewo
 	return func(next framework.HandlerFunc) framework.HandlerFunc {
 		return func(c *framework.Context) error {
 			if policy == nil {
-				return c.Error(http.StatusInternalServerError, "authz policy is not configured")
+				return c.Error(framework.Internal(errors.New("authz policy is not configured")))
 			}
 
 			user := auth.CurrentUser(c)
@@ -207,11 +206,11 @@ func Require(db *framework.DB, policy *Policy, options ...RequireOption) framewo
 			}
 
 			if db == nil {
-				return c.Error(http.StatusInternalServerError, "authz database is not configured")
+				return c.Error(framework.Internal(errors.New("authz database is not configured")))
 			}
 			resourceID := c.Param(cfg.paramName)
 			if resourceID == "" {
-				return c.Error(http.StatusInternalServerError, fmt.Sprintf("authz: route parameter %q is missing", cfg.paramName))
+				return c.Error(framework.Internal(fmt.Errorf("authz: route parameter %q is missing", cfg.paramName)))
 			}
 
 			query, err := policy.buildQuery()
@@ -219,7 +218,7 @@ func Require(db *framework.DB, policy *Policy, options ...RequireOption) framewo
 				return err
 			}
 			if query == "" {
-				return c.Error(http.StatusForbidden, "access denied")
+				return c.Forbidden("access denied")
 			}
 
 			var allowed bool
@@ -227,7 +226,7 @@ func Require(db *framework.DB, policy *Policy, options ...RequireOption) framewo
 				return fmt.Errorf("authz: policy %q check failed: %w", policy.Name(), err)
 			}
 			if !allowed {
-				return c.Error(http.StatusForbidden, "access denied")
+				return c.Forbidden("access denied")
 			}
 			return next(c)
 		}

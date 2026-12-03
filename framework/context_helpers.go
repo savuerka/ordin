@@ -2,6 +2,10 @@ package framework
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"strconv"
 )
@@ -29,24 +33,92 @@ func (c *Context) NoContent() error {
 	return nil
 }
 
-func (c *Context) Error(code int, message string) error {
-	return c.JSON(code, map[string]string{"error": message})
+// Error responds with a normalized error envelope. Rules:
+//   - *HTTPError is used as given (public message + code + details)
+//   - *ValidationError becomes 422 with a fields map
+//   - any other error is internal: the client gets a generic
+//     "internal server error", the cause goes to the log
+func (c *Context) Error(err error) error {
+	if err == nil {
+		return nil
+	}
+	return c.respondError(normalizeError(err))
 }
 
-func (c *Context) BadRequest(message string) error {
-	return c.Error(http.StatusBadRequest, message)
+// respondError writes the error envelope and logs internal causes.
+func (c *Context) respondError(httpErr *HTTPError) error {
+	if httpErr.Err != nil {
+		attrs := []any{
+			"error", httpErr.Err.Error(),
+			"code", string(httpErr.Code),
+			"method", c.Request.Method,
+			"path", c.Request.URL.Path,
+		}
+		if id := RequestIDFrom(c); id != "" {
+			attrs = append(attrs, "request_id", id)
+		}
+		slog.Error("request failed", attrs...)
+	}
+
+	if tracked, ok := c.Writer.(*statusResponseWriter); ok && tracked.wroteHeader {
+		return nil // response already started; nothing safe to write
+	}
+
+	payload := errorPayload(httpErr, RequestIDFrom(c), c.debug)
+	c.Writer.Header().Set("Content-Type", "application/json; charset=utf-8")
+	c.Writer.WriteHeader(httpErr.Status)
+	return json.NewEncoder(c.Writer).Encode(payload)
 }
 
-func (c *Context) Unauthorized(message string) error {
-	return c.Error(http.StatusUnauthorized, message)
+// respondTyped implements the short helpers: strings are always public
+// errors with the given code; errors are normalized by type.
+func (c *Context) respondTyped(value any, code ErrorCode) error {
+	switch v := value.(type) {
+	case nil:
+		return nil
+	case string:
+		return c.respondError(Public(v, code))
+	case error:
+		return c.Error(v)
+	default:
+		return c.respondError(Public(fmt.Sprint(v), code))
+	}
 }
 
-func (c *Context) Forbidden(message string) error {
-	return c.Error(http.StatusForbidden, message)
+// BadRequest responds 400 bad_request. Accepts a public message string or an
+// error (normalized: *HTTPError as-is, validation → 422, other → internal).
+func (c *Context) BadRequest(value any) error {
+	return c.respondTyped(value, CodeBadRequest)
 }
 
-func (c *Context) NotFound(message string) error {
-	return c.Error(http.StatusNotFound, message)
+// Unauthorized responds 401 unauthorized.
+func (c *Context) Unauthorized(value any) error {
+	return c.respondTyped(value, CodeUnauthorized)
+}
+
+// Forbidden responds 403 forbidden.
+func (c *Context) Forbidden(value any) error {
+	return c.respondTyped(value, CodeForbidden)
+}
+
+// NotFound responds 404 not_found.
+func (c *Context) NotFound(value any) error {
+	return c.respondTyped(value, CodeNotFound)
+}
+
+// Conflict responds 409 conflict.
+func (c *Context) Conflict(value any) error {
+	return c.respondTyped(value, CodeConflict)
+}
+
+// UnprocessableEntity responds 422 unprocessable_entity.
+func (c *Context) UnprocessableEntity(value any) error {
+	return c.respondTyped(value, CodeUnprocessableEntity)
+}
+
+// TooManyRequests responds 429 too_many_requests.
+func (c *Context) TooManyRequests(value any) error {
+	return c.respondTyped(value, CodeTooManyRequests)
 }
 
 // Storage returns the configured object storage service.
@@ -145,7 +217,7 @@ func (c *Context) View(name string, data any) error {
 // ViewStatus renders a configured HTML view with a custom HTTP status.
 func (c *Context) ViewStatus(code int, name string, data any) error {
 	if c.renderer == nil {
-		return c.Error(http.StatusInternalServerError, "view renderer is not configured")
+		return c.Error(Internal(errors.New("view renderer is not configured")))
 	}
 	return c.renderer.Render(c.Writer, code, name, data)
 }

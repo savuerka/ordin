@@ -3,9 +3,10 @@ package framework
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"log"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"runtime/debug"
 	"strings"
 	"time"
 )
@@ -134,13 +135,25 @@ func (w *statusResponseWriter) statusCode() int {
 	return w.status
 }
 
+// Recover converts panics into a 500 internal_error envelope and logs the
+// panic value with a stack trace and the request id. It is enabled by
+// default in New(); disable with WithoutRecover().
 func Recover() Middleware {
 	return func(next HandlerFunc) HandlerFunc {
 		return func(c *Context) (err error) {
 			defer func() {
 				if r := recover(); r != nil {
-					log.Printf("panic recovered: %v", r)
-					err = c.JSON(http.StatusInternalServerError, map[string]string{"error": "internal server error"})
+					attrs := []any{
+						"panic", fmt.Sprint(r),
+						"method", c.Request.Method,
+						"path", c.Request.URL.Path,
+						"stack", string(debug.Stack()),
+					}
+					if id := RequestIDFrom(c); id != "" {
+						attrs = append(attrs, "request_id", id)
+					}
+					slog.Error("panic recovered", attrs...)
+					err = c.respondError(Internal(fmt.Errorf("panic: %v", r)))
 				}
 			}()
 			return next(c)

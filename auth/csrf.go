@@ -73,7 +73,7 @@ func CSRF(options ...CSRFOption) framework.Middleware {
 				header := c.Header(cfg.HeaderName)
 				if cookieErr != nil || cookie.Value == "" || header == "" ||
 					subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(header)) != 1 {
-					return c.Error(http.StatusForbidden, "invalid CSRF token")
+					return c.Forbidden("invalid CSRF token")
 				}
 				return next(c)
 			}

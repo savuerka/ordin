@@ -3,7 +3,6 @@ package ratelimit
 
 import (
 	"fmt"
-	"net/http"
 	"strings"
 	"time"
 
@@ -66,7 +65,7 @@ func PerIP(redis *framework.RedisCache, n int, window time.Duration) framework.M
 			}
 			if !allowed {
 				c.Writer.Header().Set("Retry-After", fmt.Sprintf("%d", int(window.Seconds())))
-				return c.Error(http.StatusTooManyRequests, "too many requests, slow down")
+				return c.TooManyRequests("too many requests, slow down")
 			}
 			return next(c)
 		}

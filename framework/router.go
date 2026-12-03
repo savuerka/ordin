@@ -1,7 +1,7 @@
 package framework
 
 import (
-	"log"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -153,55 +153,23 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 
 	if len(allowed) > 0 {
 		w.Header().Set("Allow", strings.Join(allowed, ", "))
-		_ = writeError(tracked, http.StatusMethodNotAllowed, "method not allowed", r.config.debug, nil)
+		ctx := newContext(tracked, req, nil, r.config)
+		_ = ctx.respondError(Public("method not allowed", CodeMethodNotAllowed))
 		return
 	}
 
 	http.NotFound(w, req)
 }
 
-// handleError writes an error response without leaking internals in production.
+// handleError normalizes a handler error and writes the error envelope
+// without leaking internals in production.
 func (r *Router) handleError(ctx *Context, w *statusResponseWriter, err error) {
 	if w.wroteHeader {
 		// The handler already started the response; nothing safe to write.
-		log.Printf("ordin: handler error after response started: %v", err)
+		slog.Error("handler error after response started", "error", err.Error(), "path", ctx.Request.URL.Path)
 		return
 	}
-	log.Printf("ordin: handler error: %s %s: %v", ctx.Request.Method, ctx.Request.URL.Path, err)
-	_ = writeError(w, http.StatusInternalServerError, "internal server error", r.config.debug, err)
-}
-
-func writeError(w http.ResponseWriter, status int, public string, debug bool, err error) error {
-	message := public
-	if debug && err != nil {
-		message = err.Error()
-	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	_, writeErr := w.Write([]byte(`{"error":` + quoteJSON(message) + `}`))
-	return writeErr
-}
-
-func quoteJSON(s string) string {
-	var b strings.Builder
-	b.WriteByte('"')
-	for _, r := range s {
-		switch r {
-		case '"', '\\':
-			b.WriteByte('\\')
-			b.WriteRune(r)
-		case '\n':
-			b.WriteString(`\n`)
-		case '\r':
-			b.WriteString(`\r`)
-		case '\t':
-			b.WriteString(`\t`)
-		default:
-			b.WriteRune(r)
-		}
-	}
-	b.WriteByte('"')
-	return b.String()
+	_ = ctx.Error(err)
 }
 
 func appendUnique(values []string, value string) []string {

@@ -62,6 +62,49 @@ type PipelineStepOption = framework.PipelineStepOption
 
 var ErrCacheMiss = framework.ErrCacheMiss
 
+// Error handling: public vs internal errors and stable error codes.
+type HTTPError = framework.HTTPError
+type ErrorCode = framework.ErrorCode
+
+const (
+	CodeBadRequest          = framework.CodeBadRequest
+	CodeUnauthorized        = framework.CodeUnauthorized
+	CodeForbidden           = framework.CodeForbidden
+	CodeNotFound            = framework.CodeNotFound
+	CodeConflict            = framework.CodeConflict
+	CodeUnprocessableEntity = framework.CodeUnprocessableEntity
+	CodeInternal            = framework.CodeInternal
+	CodeServiceUnavailable  = framework.CodeServiceUnavailable
+	CodeTooManyRequests     = framework.CodeTooManyRequests
+	CodeMethodNotAllowed    = framework.CodeMethodNotAllowed
+)
+
+// Public creates a client-visible error with a stable code.
+func Public(message string, code ErrorCode) *HTTPError {
+	return framework.Public(message, code)
+}
+
+// Internal wraps a cause as 500 internal_error: the client gets a generic
+// message, the cause is logged only.
+func Internal(cause error) *HTTPError {
+	return framework.Internal(cause)
+}
+
+// WithoutRecover disables the default panic recovery middleware.
+func WithoutRecover() Option {
+	return framework.WithoutRecover()
+}
+
+// RequestID is a middleware assigning/echoing X-Request-ID.
+func RequestID() Middleware {
+	return framework.RequestID()
+}
+
+// RequestIDFrom returns the request id stored by the RequestID middleware.
+func RequestIDFrom(c *Context) string {
+	return framework.RequestIDFrom(c)
+}
+
 func New(options ...Option) *App {
 	return framework.New(options...)
 }

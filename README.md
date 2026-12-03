@@ -594,6 +594,57 @@ if err != nil {
 }
 ```
 
+## Обработка ошибок
+
+ORDIN разделяет ошибки на **public** (клиент видит сообщение и код) и
+**internal** (клиент получает generic-ответ, причина уходит в лог).
+Все ошибки отдаются единым envelope:
+
+```json
+{ "error": "invalid email", "code": "unprocessable_entity", "request_id": "a1b2...", "field": "email" }
+```
+
+```go
+// Public: клиент получает {"error": "invalid id", "code": "bad_request"}
+return ordin.Public("invalid id", ordin.CodeBadRequest)
+
+// Internal: клиент получает {"error": "internal server error", "code": "internal_error"},
+// а текст ошибки БД — только в лог (со stack trace и request-id для паник)
+return c.Error(ordin.Internal(fmt.Errorf("pgx: %w", cause)))
+
+// Детали для клиента
+return ordin.Public("email is taken", ordin.CodeConflict).With("field", "email")
+```
+
+Короткие ответы контекста принимают и строки (всегда public, код из имени
+метода), и ошибки:
+
+```go
+return c.BadRequest("invalid id")   // 400 bad_request
+return c.BadRequest(err)            // *HTTPError — как задано; validate-ошибка → 422;
+                                    // любая другая ошибка → 500 internal_error
+return c.Conflict("email is taken") // 409 conflict
+```
+
+Коды: `bad_request`, `unauthorized`, `forbidden`, `not_found`, `conflict`,
+`unprocessable_entity`, `internal_error`, `service_unavailable`,
+`too_many_requests`, `method_not_allowed`.
+
+Ошибки валидации (`c.Validate`) автоматически превращаются в 422 с картой полей:
+
+```json
+{ "error": "validation failed", "code": "unprocessable_entity", "fields": { "Email": "email", "Name": "min=2" } }
+```
+
+Panic recovery включён по умолчанию в `ordin.New()`: паника в handler
+превращается в 500 `internal_error`, стектрейс и request-id пишутся в лог,
+соединение не рвётся. Отключение — `ordin.WithoutRecover()`.
+
+> **Миграция с v0.2.x**: сигнатуры `c.BadRequest`/`c.Unauthorized`/... изменились
+> с `string` на `any`, `c.Error(code, msg)` заменён на `c.Error(err)`.
+> Строковые вызовы работают как раньше; для кастомных статусов используйте
+> `c.Error(ordin.Public("msg", ordin.CodeServiceUnavailable))`.
+
 ## Миграции
 
 Файлы миграций лежат в папке, например:

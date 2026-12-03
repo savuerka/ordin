@@ -40,7 +40,7 @@ func (uc UserController) Show(c *ordin.Context) error {
 func (uc UserController) Store(c *ordin.Context) error {
 	user, err := ordin.Bind[models.User](c)
 	if err != nil {
-		return c.BadRequest(err.Error())
+		return c.BadRequest("invalid JSON body")
 	}
 
 	if err := ordin.Query[models.User](uc.DB, "users").Create(c.Ctx(), user); err != nil {

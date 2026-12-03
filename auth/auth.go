@@ -43,6 +43,8 @@ var (
 	ErrSessionNotFound = errors.New("auth: session not found")
 	ErrEmailTaken      = errors.New("auth: email is already registered")
 	ErrInvalidCreds    = errors.New("auth: invalid email or password")
+	ErrInvalidEmail    = errors.New("auth: invalid email")
+	ErrWeakPassword    = errors.New("auth: password must be at least 8 characters")
 )
 
 // User is an authenticated account. PasswordHash is never serialized to JSON.
@@ -151,10 +153,10 @@ func (m *Manager) Register(ctx context.Context, email, username, password string
 	email = strings.ToLower(strings.TrimSpace(email))
 	username = strings.TrimSpace(username)
 	if !validEmail(email) {
-		return nil, errors.New("auth: invalid email")
+		return nil, ErrInvalidEmail
 	}
 	if len(password) < 8 {
-		return nil, errors.New("auth: password must be at least 8 characters")
+		return nil, ErrWeakPassword
 	}
 
 	hash, err := m.HashPassword(password)
@@ -317,7 +319,7 @@ func Required() framework.Middleware {
 		return func(c *framework.Context) error {
 			manager := ManagerFrom(c)
 			if manager == nil {
-				return c.Error(http.StatusInternalServerError, "auth is not configured")
+				return c.Error(framework.Internal(errors.New("auth is not configured")))
 			}
 			user := manager.Authenticate(c)
 			if user == nil {
@@ -349,7 +351,7 @@ func Optional() framework.Middleware {
 func RegisterHandler(c *framework.Context) error {
 	manager := ManagerFrom(c)
 	if manager == nil {
-		return c.Error(http.StatusInternalServerError, "auth is not configured")
+		return c.Error(framework.Internal(errors.New("auth is not configured")))
 	}
 
 	var body struct {
@@ -362,11 +364,15 @@ func RegisterHandler(c *framework.Context) error {
 	}
 
 	user, err := manager.Register(c.Ctx(), body.Email, body.Username, body.Password)
-	if err != nil {
-		if errors.Is(err, ErrEmailTaken) {
-			return c.Error(http.StatusConflict, "email is already registered")
-		}
-		return c.BadRequest(strings.TrimPrefix(err.Error(), "auth: "))
+	switch {
+	case errors.Is(err, ErrEmailTaken):
+		return c.Conflict("email is already registered")
+	case errors.Is(err, ErrInvalidEmail):
+		return c.BadRequest(framework.Public("invalid email", framework.CodeUnprocessableEntity).With("field", "email"))
+	case errors.Is(err, ErrWeakPassword):
+		return c.BadRequest(framework.Public("password must be at least 8 characters", framework.CodeUnprocessableEntity).With("field", "password"))
+	case err != nil:
+		return err // internal: generic 500 to the client, cause in the log
 	}
 	return c.JSON(http.StatusCreated, user)
 }
@@ -376,7 +382,7 @@ func RegisterHandler(c *framework.Context) error {
 func LoginHandler(c *framework.Context) error {
 	manager := ManagerFrom(c)
 	if manager == nil {
-		return c.Error(http.StatusInternalServerError, "auth is not configured")
+		return c.Error(framework.Internal(errors.New("auth is not configured")))
 	}
 
 	var body struct {
@@ -403,7 +409,7 @@ func LoginHandler(c *framework.Context) error {
 func LogoutHandler(c *framework.Context) error {
 	manager := ManagerFrom(c)
 	if manager == nil {
-		return c.Error(http.StatusInternalServerError, "auth is not configured")
+		return c.Error(framework.Internal(errors.New("auth is not configured")))
 	}
 	if err := manager.Logout(c); err != nil {
 		return err

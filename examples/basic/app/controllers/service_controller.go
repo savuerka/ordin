@@ -14,12 +14,12 @@ type ServiceController struct{}
 
 func (ServiceController) Upload(c *ordin.Context) error {
 	if c.Storage() == nil {
-		return c.Error(503, "storage is not configured")
+		return c.Error(ordin.Public("storage is not configured", ordin.CodeServiceUnavailable))
 	}
 
 	file, header, err := c.Request.FormFile("file")
 	if err != nil {
-		return c.BadRequest(err.Error())
+		return c.BadRequest("expected a multipart file field named \"file\"")
 	}
 	defer file.Close()
 
@@ -44,7 +44,7 @@ func (ServiceController) Upload(c *ordin.Context) error {
 
 func (ServiceController) QueueWelcome(c *ordin.Context) error {
 	if c.Queue() == nil {
-		return c.Error(503, "queue is not configured")
+		return c.Error(ordin.Public("queue is not configured", ordin.CodeServiceUnavailable))
 	}
 
 	email := c.Query("email")
@@ -67,7 +67,7 @@ func (ServiceController) QueueWelcome(c *ordin.Context) error {
 
 func (ServiceController) CacheDemo(c *ordin.Context) error {
 	if c.Cache() == nil {
-		return c.Error(503, "cache is not configured")
+		return c.Error(ordin.Public("cache is not configured", ordin.CodeServiceUnavailable))
 	}
 
 	key := c.Query("key")
@@ -96,12 +96,12 @@ func (ServiceController) CacheDemo(c *ordin.Context) error {
 
 func (ServiceController) SFTPUpload(c *ordin.Context) error {
 	if c.SFTP() == nil {
-		return c.Error(503, "sftp transport is not configured")
+		return c.Error(ordin.Public("sftp transport is not configured", ordin.CodeServiceUnavailable))
 	}
 
 	localPath, remotePath, cleanup, err := saveRequestFile(c, "sftp")
 	if err != nil {
-		return c.BadRequest(err.Error())
+		return c.BadRequest("expected a multipart file upload")
 	}
 	defer cleanup()
 
@@ -115,7 +115,7 @@ func (ServiceController) SFTPUpload(c *ordin.Context) error {
 
 func (ServiceController) SchedulerJobs(c *ordin.Context) error {
 	if c.Scheduler() == nil {
-		return c.Error(503, "scheduler is not configured")
+		return c.Error(ordin.Public("scheduler is not configured", ordin.CodeServiceUnavailable))
 	}
 
 	jobs := make([]ordin.Data, 0)
@@ -131,12 +131,12 @@ func (ServiceController) SchedulerJobs(c *ordin.Context) error {
 
 func (ServiceController) PipelineShipment(c *ordin.Context) error {
 	if c.SFTP() == nil {
-		return c.Error(503, "sftp transport is not configured")
+		return c.Error(ordin.Public("sftp transport is not configured", ordin.CodeServiceUnavailable))
 	}
 
 	localPath, remotePath, cleanup, err := saveRequestFile(c, "pipeline")
 	if err != nil {
-		return c.BadRequest(err.Error())
+		return c.BadRequest("expected a multipart file upload")
 	}
 	defer cleanup()
 
