@@ -105,6 +105,11 @@ func TestBadRequestWithHTTPErrorPassthrough(t *testing.T) {
 }
 
 func TestInternalErrorDoesNotLeak(t *testing.T) {
+	var logBuf bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
+	defer slog.SetDefault(previous)
+
 	app := New() // production mode: no Dev()
 	app.Get("/db", func(c *Context) error {
 		return fmt.Errorf("pgx: connect db-pass=hunter2 host=10.0.0.5 table=users: %w", errors.New("timeout"))
@@ -123,6 +128,11 @@ func TestInternalErrorDoesNotLeak(t *testing.T) {
 		if strings.Contains(raw, forbidden) {
 			t.Fatalf("internal detail %q leaked: %s", forbidden, raw)
 		}
+	}
+
+	logs := logBuf.String()
+	if !strings.Contains(logs, "hunter2") || !strings.Contains(logs, "stack=") {
+		t.Fatalf("internal log must contain the full cause and stack trace: %s", logs)
 	}
 }
 
@@ -208,6 +218,20 @@ func TestWithoutRecover(t *testing.T) {
 		}
 	}()
 	serve(t, app.Router, http.MethodGet, "/panic")
+}
+
+func TestNotFoundUsesErrorEnvelope(t *testing.T) {
+	app := New()
+	app.Use(RequestID())
+
+	rec := serve(t, app.Router, http.MethodGet, "/missing")
+	body := errorBody(t, rec)
+	if rec.Code != http.StatusNotFound || body["code"] != "not_found" || body["error"] != "not found" {
+		t.Fatalf("unexpected 404 envelope: status=%d body=%v", rec.Code, body)
+	}
+	if body["request_id"] == "" {
+		t.Fatalf("404 envelope must contain request_id: %v", body)
+	}
 }
 
 func TestInternalHelperUnwrap(t *testing.T) {

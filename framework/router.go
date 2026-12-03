@@ -34,7 +34,6 @@ type routerConfig struct {
 	cache     Cache
 	sftp      FileTransport
 	scheduler *Scheduler
-	debug     bool
 	services  map[string]any
 }
 
@@ -158,7 +157,8 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	http.NotFound(w, req)
+	ctx := newContext(tracked, req, nil, r.config)
+	_ = ctx.respondError(Public("not found", CodeNotFound))
 }
 
 // handleError normalizes a handler error and writes the error envelope

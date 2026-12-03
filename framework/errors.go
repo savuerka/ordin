@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"runtime/debug"
 )
 
 // ErrorCode is a stable, machine-readable public error code.
@@ -44,6 +45,7 @@ type HTTPError struct {
 	Message string         // public message
 	Err     error          // internal cause, never serialized
 	Details map[string]any // optional client-visible details (e.g. "fields")
+	stack   []byte         // creation stack for internal errors, log-only
 }
 
 // Error implements error. It returns the internal cause when present so logs
@@ -92,6 +94,7 @@ func Internal(cause error) *HTTPError {
 		Code:    CodeInternal,
 		Message: "internal server error",
 		Err:     cause,
+		stack:   debug.Stack(),
 	}
 }
 
@@ -126,13 +129,9 @@ func (e *ValidationError) HTTPError() *HTTPError {
 
 // errorPayload builds the response envelope:
 // {"error": "...", "code": "...", "request_id": "...", ...details}
-func errorPayload(httpErr *HTTPError, requestID string, debug bool) map[string]any {
-	message := httpErr.Message
-	if debug && httpErr.Err != nil {
-		message = httpErr.Err.Error()
-	}
+func errorPayload(httpErr *HTTPError, requestID string) map[string]any {
 	payload := map[string]any{
-		"error": message,
+		"error": httpErr.Message,
 		"code":  string(httpErr.Code),
 	}
 	if requestID != "" {

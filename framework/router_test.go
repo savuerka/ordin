@@ -142,16 +142,18 @@ func TestRouterErrorHiddenInProduction(t *testing.T) {
 	}
 }
 
-func TestRouterErrorVerboseInDebug(t *testing.T) {
-	r := NewRouter()
-	r.config.debug = true
-	r.Get("/boom", func(c *Context) error {
+func TestRouterInternalErrorHiddenInDev(t *testing.T) {
+	app := New(Dev())
+	app.Get("/boom", func(c *Context) error {
 		return errors.New("detailed reason")
 	})
 
-	rec := serve(t, r, http.MethodGet, "/boom")
-	if !strings.Contains(rec.Body.String(), "detailed reason") {
-		t.Fatalf("debug mode must expose error text: %q", rec.Body.String())
+	rec := serve(t, app.Router, http.MethodGet, "/boom")
+	if strings.Contains(rec.Body.String(), "detailed reason") {
+		t.Fatalf("Dev mode must not expose internal error text: %q", rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "internal server error") {
+		t.Fatalf("expected generic internal error: %q", rec.Body.String())
 	}
 }
 

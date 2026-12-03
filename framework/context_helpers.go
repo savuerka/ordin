@@ -57,6 +57,9 @@ func (c *Context) respondError(httpErr *HTTPError) error {
 		if id := RequestIDFrom(c); id != "" {
 			attrs = append(attrs, "request_id", id)
 		}
+		if len(httpErr.stack) > 0 {
+			attrs = append(attrs, "stack", string(httpErr.stack))
+		}
 		slog.Error("request failed", attrs...)
 	}
 
@@ -64,7 +67,7 @@ func (c *Context) respondError(httpErr *HTTPError) error {
 		return nil // response already started; nothing safe to write
 	}
 
-	payload := errorPayload(httpErr, RequestIDFrom(c), c.debug)
+	payload := errorPayload(httpErr, RequestIDFrom(c))
 	c.Writer.Header().Set("Content-Type", "application/json; charset=utf-8")
 	c.Writer.WriteHeader(httpErr.Status)
 	return json.NewEncoder(c.Writer).Encode(payload)

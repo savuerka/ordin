@@ -162,12 +162,11 @@ func WithMiddleware(middlewares ...Middleware) Option {
 	}
 }
 
-// Dev enables a small development preset: request ids, request logging and
-// verbose error responses (internal error text is returned to the client).
-// Panic recovery is on by default in New().
+// Dev enables a small development preset: request ids and request logging.
+// Internal error details remain log-only in every environment. Panic recovery
+// is on by default in New().
 func Dev() Option {
 	return func(app *App) {
-		app.Router.config.debug = true
 		app.Use(RequestID(), Logger())
 	}
 }
