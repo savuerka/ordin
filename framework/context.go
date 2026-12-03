@@ -12,6 +12,7 @@ type Context struct {
 	Writer    http.ResponseWriter
 	Request   *http.Request
 	params    map[string]string
+	values    map[string]any
 	renderer  Renderer
 	storage   Storage
 	queue     Queue
@@ -39,6 +40,30 @@ func newContext(w http.ResponseWriter, r *http.Request, params map[string]string
 
 func (c *Context) Param(name string) string {
 	return c.params[name]
+}
+
+// Set stores a request-scoped value. It is the way middleware passes data
+// (authenticated user, request id, ...) to handlers.
+func (c *Context) Set(key string, value any) {
+	if c.values == nil {
+		c.values = map[string]any{}
+	}
+	c.values[key] = value
+}
+
+// Get returns a request-scoped value stored via Set.
+func (c *Context) Get(key string) (any, bool) {
+	if c == nil || c.values == nil {
+		return nil, false
+	}
+	value, ok := c.values[key]
+	return value, ok
+}
+
+// Value returns a request-scoped value stored via Set or nil.
+func (c *Context) Value(key string) any {
+	value, _ := c.Get(key)
+	return value
 }
 
 func (c *Context) Query(name string) string {

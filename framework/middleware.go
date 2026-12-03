@@ -60,6 +60,17 @@ func (w *statusResponseWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
 
+// Flush implements http.Flusher so streaming responses (SSE) keep working
+// through the tracking writer.
+func (w *statusResponseWriter) Flush() {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
 func (w *statusResponseWriter) statusCode() int {
 	if w.status == 0 {
 		return http.StatusOK

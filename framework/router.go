@@ -1,7 +1,9 @@
 package framework
 
 import (
+	"log"
 	"net/http"
+	"net/url"
 	"strings"
 )
 
@@ -11,6 +13,18 @@ type route struct {
 	parts       []string
 	handler     HandlerFunc
 	middlewares []Middleware
+	chain       HandlerFunc
+}
+
+// paramCount reports how many segments are dynamic. Lower is more specific.
+func (r route) paramCount() int {
+	n := 0
+	for _, part := range r.parts {
+		if isParamPart(part) {
+			n++
+		}
+	}
+	return n
 }
 
 type routerConfig struct {
@@ -20,6 +34,7 @@ type routerConfig struct {
 	cache     Cache
 	sftp      FileTransport
 	scheduler *Scheduler
+	debug     bool
 }
 
 type Router struct {
@@ -92,28 +107,109 @@ func (r *Router) add(method, path string, h HandlerFunc, middlewares ...Middlewa
 		parts:       splitPath(full),
 		handler:     h,
 		middlewares: mw,
+		chain:       chain(h, mw...),
 	})
 }
 
 func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
-	for _, rt := range *r.routes {
-		if rt.method != req.Method {
-			continue
-		}
+	tracked := &statusResponseWriter{ResponseWriter: w}
 
-		params, ok := match(rt.parts, splitPath(req.URL.Path))
+	requestParts := splitRequestPath(req.URL)
+	var allowed []string
+	best := -1
+	bestParams := map[string]string{}
+	bestSpecificity := -1
+
+	for i := range *r.routes {
+		rt := &(*r.routes)[i]
+		params, ok := match(rt.parts, requestParts)
 		if !ok {
 			continue
 		}
+		if rt.method != req.Method {
+			allowed = appendUnique(allowed, rt.method)
+			continue
+		}
 
-		ctx := newContext(w, req, params, r.config)
-		if err := chain(rt.handler, rt.middlewares...)(ctx); err != nil {
-			_ = ctx.JSON(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		// Prefer the most specific route: static segments beat {params}.
+		// Registration order breaks ties, so earlier routes win.
+		specificity := len(rt.parts) - rt.paramCount()
+		if specificity > bestSpecificity {
+			best = i
+			bestParams = params
+			bestSpecificity = specificity
+		}
+	}
+
+	if best >= 0 {
+		rt := &(*r.routes)[best]
+		ctx := newContext(tracked, req, bestParams, r.config)
+		if err := rt.chain(ctx); err != nil {
+			r.handleError(ctx, tracked, err)
 		}
 		return
 	}
 
+	if len(allowed) > 0 {
+		w.Header().Set("Allow", strings.Join(allowed, ", "))
+		_ = writeError(tracked, http.StatusMethodNotAllowed, "method not allowed", r.config.debug, nil)
+		return
+	}
+
 	http.NotFound(w, req)
+}
+
+// handleError writes an error response without leaking internals in production.
+func (r *Router) handleError(ctx *Context, w *statusResponseWriter, err error) {
+	if w.wroteHeader {
+		// The handler already started the response; nothing safe to write.
+		log.Printf("ordin: handler error after response started: %v", err)
+		return
+	}
+	log.Printf("ordin: handler error: %s %s: %v", ctx.Request.Method, ctx.Request.URL.Path, err)
+	_ = writeError(w, http.StatusInternalServerError, "internal server error", r.config.debug, err)
+}
+
+func writeError(w http.ResponseWriter, status int, public string, debug bool, err error) error {
+	message := public
+	if debug && err != nil {
+		message = err.Error()
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_, writeErr := w.Write([]byte(`{"error":` + quoteJSON(message) + `}`))
+	return writeErr
+}
+
+func quoteJSON(s string) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '"', '\\':
+			b.WriteByte('\\')
+			b.WriteRune(r)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+func appendUnique(values []string, value string) []string {
+	for _, v := range values {
+		if v == value {
+			return values
+		}
+	}
+	return append(values, value)
 }
 
 func appendMiddlewares(base []Middleware, extra ...Middleware) []Middleware {
@@ -130,6 +226,22 @@ func splitPath(path string) []string {
 	return strings.Split(path, "/")
 }
 
+// splitRequestPath splits the escaped URL path and decodes each segment,
+// so {id} parameters arrive URL-decoded.
+func splitRequestPath(u *url.URL) []string {
+	parts := splitPath(u.EscapedPath())
+	for i, part := range parts {
+		if decoded, err := url.PathUnescape(part); err == nil {
+			parts[i] = decoded
+		}
+	}
+	return parts
+}
+
+func isParamPart(part string) bool {
+	return strings.HasPrefix(part, "{") && strings.HasSuffix(part, "}")
+}
+
 func match(patternParts, requestParts []string) (map[string]string, bool) {
 	if len(patternParts) != len(requestParts) {
 		return nil, false
@@ -138,7 +250,7 @@ func match(patternParts, requestParts []string) (map[string]string, bool) {
 	params := map[string]string{}
 	for i := range patternParts {
 		pp, rp := patternParts[i], requestParts[i]
-		if strings.HasPrefix(pp, "{") && strings.HasSuffix(pp, "}") {
+		if isParamPart(pp) {
 			params[strings.TrimSuffix(strings.TrimPrefix(pp, "{"), "}")] = rp
 			continue
 		}

@@ -2,6 +2,7 @@ package ordin
 
 import (
 	"html/template"
+	"io"
 	"os"
 	"time"
 
@@ -70,6 +71,14 @@ func NewRouter() *Router {
 
 func WithMiddleware(middlewares ...Middleware) Option {
 	return framework.WithMiddleware(middlewares...)
+}
+
+func WithCloser(closer io.Closer) Option {
+	return framework.WithCloser(closer)
+}
+
+func WithShutdownTimeout(timeout time.Duration) Option {
+	return framework.WithShutdownTimeout(timeout)
 }
 
 func WithRenderer(renderer Renderer) Option {

@@ -95,11 +95,24 @@ func (q *QueryBuilder) Get(ctx context.Context, dst any) error {
 	return scanAll(rows, dst)
 }
 
+// First selects a single row. It returns sql.ErrNoRows when nothing matches.
+// Like every builder method it mutates the builder: after First the limit
+// stays 1, so do not reuse the builder for other queries.
 func (q *QueryBuilder) First(ctx context.Context, dst any) error {
 	q.limit = 1
 	query, args := q.buildSelect()
-	row := q.db.QueryRowContext(ctx, query, args...)
-	return scanRow(row, dst)
+	rows, err := q.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		return sql.ErrNoRows
+	}
+	return scanCurrent(rows, dst)
 }
 
 func (q *QueryBuilder) Insert(ctx context.Context, model any) error {
@@ -207,6 +220,22 @@ func scanRow(row rowScanner, dst any) error {
 	fields := dbFieldsInStructOrder(v)
 	values, ptrs := rawScanTargets(len(fields))
 	if err := row.Scan(ptrs...); err != nil {
+		return err
+	}
+	return assignScannedValues(v, fields, values)
+}
+
+// scanCurrent scans the current row of rows into a struct pointer, mapping
+// result columns to struct fields by db tag (same rules as scanAll).
+func scanCurrent(rows *sql.Rows, dst any) error {
+	v := reflect.Indirect(reflect.ValueOf(dst))
+	cols, err := rows.Columns()
+	if err != nil {
+		return err
+	}
+	fields := dbFieldsByColumns(v, cols)
+	values, ptrs := rawScanTargets(len(cols))
+	if err := rows.Scan(ptrs...); err != nil {
 		return err
 	}
 	return assignScannedValues(v, fields, values)
@@ -396,16 +425,56 @@ func assignScannedValue(field reflect.Value, value any) error {
 	return fmt.Errorf("cannot assign database value %T to %s", value, field.Type())
 }
 
+// bindPlaceholders rewrites ? placeholders into PostgreSQL $N form.
+// Question marks inside single-quoted strings, double-quoted identifiers,
+// line comments and dollar-quoted blocks are left untouched.
 func bindPlaceholders(query string) string {
 	var b strings.Builder
 	n := 1
-	for _, ch := range query {
-		if ch == '?' {
+	for i := 0; i < len(query); i++ {
+		ch := query[i]
+		switch ch {
+		case '\'':
+			// Copy the whole single-quoted literal, honoring '' escapes.
+			b.WriteByte(ch)
+			for i++; i < len(query); i++ {
+				b.WriteByte(query[i])
+				if query[i] == '\'' {
+					if i+1 < len(query) && query[i+1] == '\'' {
+						b.WriteByte(query[i+1])
+						i++
+						continue
+					}
+					break
+				}
+			}
+		case '"':
+			// Copy the whole quoted identifier.
+			b.WriteByte(ch)
+			for i++; i < len(query); i++ {
+				b.WriteByte(query[i])
+				if query[i] == '"' {
+					break
+				}
+			}
+		case '-':
+			// Copy line comments as is.
+			if i+1 < len(query) && query[i+1] == '-' {
+				for ; i < len(query) && query[i] != '\n'; i++ {
+					b.WriteByte(query[i])
+				}
+				if i < len(query) {
+					b.WriteByte(query[i])
+				}
+				continue
+			}
+			b.WriteByte(ch)
+		case '?':
 			b.WriteString(fmt.Sprintf("$%d", n))
 			n++
-			continue
+		default:
+			b.WriteByte(ch)
 		}
-		b.WriteRune(ch)
 	}
 	return b.String()
 }
