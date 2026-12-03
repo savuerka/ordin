@@ -6,6 +6,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/savuerka/ordin/auth"
 	"github.com/savuerka/ordin/framework"
 )
 
@@ -79,6 +80,17 @@ func WithCloser(closer io.Closer) Option {
 
 func WithShutdownTimeout(timeout time.Duration) Option {
 	return framework.WithShutdownTimeout(timeout)
+}
+
+// WithAuth enables session authentication backed by the given Postgres DB.
+// Run auth.Migrate(db) once on startup to create the users/sessions tables.
+func WithAuth(db *DB, options ...auth.Option) Option {
+	return framework.WithService(auth.ServiceKey, auth.NewPostgresManager(db, options...))
+}
+
+// WithAuthManager registers a preconfigured auth manager (custom store, etc).
+func WithAuthManager(manager *auth.Manager) Option {
+	return framework.WithService(auth.ServiceKey, manager)
 }
 
 func WithRenderer(renderer Renderer) Option {

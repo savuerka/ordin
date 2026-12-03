@@ -35,6 +35,7 @@ type routerConfig struct {
 	sftp      FileTransport
 	scheduler *Scheduler
 	debug     bool
+	services  map[string]any
 }
 
 type Router struct {

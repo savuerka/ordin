@@ -129,6 +129,14 @@ func (c *Context) MustScheduler() *Scheduler {
 	return c.scheduler
 }
 
+// Service returns a named service registered via WithService, or nil.
+func (c *Context) Service(key string) any {
+	if c == nil || c.services == nil {
+		return nil
+	}
+	return c.services[key]
+}
+
 // View renders a configured HTML view with HTTP 200.
 func (c *Context) View(name string, data any) error {
 	return c.ViewStatus(http.StatusOK, name, data)

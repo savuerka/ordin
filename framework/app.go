@@ -208,6 +208,19 @@ func WithSFTP(transport FileTransport) Option {
 	}
 }
 
+// WithService registers an arbitrary named service (auth manager, mailer, ...)
+// available through Context.Service(key). It is the extension point used by
+// optional packages such as auth.
+func WithService(key string, service any) Option {
+	return func(app *App) {
+		if app.Router.config.services == nil {
+			app.Router.config.services = map[string]any{}
+		}
+		app.Router.config.services[key] = service
+		app.addCloser(service)
+	}
+}
+
 // WithScheduler sets the default scheduler available through Context.Scheduler().
 func WithScheduler(scheduler *Scheduler) Option {
 	return func(app *App) {

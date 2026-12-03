@@ -19,6 +19,7 @@ type Context struct {
 	cache     Cache
 	sftp      FileTransport
 	scheduler *Scheduler
+	services  map[string]any
 }
 
 func newContext(w http.ResponseWriter, r *http.Request, params map[string]string, config *routerConfig) *Context {
@@ -35,6 +36,7 @@ func newContext(w http.ResponseWriter, r *http.Request, params map[string]string
 		cache:     config.cache,
 		sftp:      config.sftp,
 		scheduler: config.scheduler,
+		services:  config.services,
 	}
 }
 
