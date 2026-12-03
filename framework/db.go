@@ -211,20 +211,6 @@ func parseDBTag(tag string) (string, map[string]bool) {
 	return name, options
 }
 
-type rowScanner interface {
-	Scan(dest ...any) error
-}
-
-func scanRow(row rowScanner, dst any) error {
-	v := reflect.Indirect(reflect.ValueOf(dst))
-	fields := dbFieldsInStructOrder(v)
-	values, ptrs := rawScanTargets(len(fields))
-	if err := row.Scan(ptrs...); err != nil {
-		return err
-	}
-	return assignScannedValues(v, fields, values)
-}
-
 // scanCurrent scans the current row of rows into a struct pointer, mapping
 // result columns to struct fields by db tag (same rules as scanAll).
 func scanCurrent(rows *sql.Rows, dst any) error {
@@ -271,20 +257,6 @@ func rawScanTargets(n int) ([]any, []any) {
 		ptrs[i] = &values[i]
 	}
 	return values, ptrs
-}
-
-func dbFieldsInStructOrder(v reflect.Value) []int {
-	fields := make([]int, 0, v.NumField())
-	for i := 0; i < v.NumField(); i++ {
-		if !v.Field(i).CanSet() {
-			continue
-		}
-		if tag, _ := parseDBTag(v.Type().Field(i).Tag.Get("db")); tag == "-" {
-			continue
-		}
-		fields = append(fields, i)
-	}
-	return fields
 }
 
 func dbFieldsByColumns(v reflect.Value, cols []string) []int {
