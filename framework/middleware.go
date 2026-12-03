@@ -1,10 +1,48 @@
 package framework
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"log"
+	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 )
+
+// RequestIDKey is the context key under which the request id is stored.
+const RequestIDKey = "request_id"
+
+// RequestID assigns a request id to every request: it reuses an incoming
+// X-Request-ID header or generates a random one, stores it in the context
+// (Context.Value(RequestIDKey)) and echoes it in the response header.
+func RequestID() Middleware {
+	return func(next HandlerFunc) HandlerFunc {
+		return func(c *Context) error {
+			id := strings.TrimSpace(c.Header("X-Request-ID"))
+			if id == "" || len(id) > 128 {
+				id = newRequestID()
+			}
+			c.Set(RequestIDKey, id)
+			c.Writer.Header().Set("X-Request-ID", id)
+			return next(c)
+		}
+	}
+}
+
+func newRequestID() string {
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		return "req-unknown"
+	}
+	return hex.EncodeToString(buf)
+}
+
+// RequestIDFrom returns the request id stored by the RequestID middleware.
+func RequestIDFrom(c *Context) string {
+	id, _ := c.Value(RequestIDKey).(string)
+	return id
+}
 
 type HandlerFunc func(*Context) error
 
@@ -17,6 +55,8 @@ func chain(h HandlerFunc, middlewares ...Middleware) HandlerFunc {
 	return h
 }
 
+// Logger logs every request through log/slog with method, path, status,
+// duration and request id (when the RequestID middleware ran before it).
 func Logger() Middleware {
 	return func(next HandlerFunc) HandlerFunc {
 		return func(c *Context) error {
@@ -28,7 +68,23 @@ func Logger() Middleware {
 			if err != nil && !writer.wroteHeader {
 				statusCode = http.StatusInternalServerError
 			}
-			log.Printf("%s %s %s %s %d", c.Request.RemoteAddr, c.Request.Method, c.Request.URL.Path, time.Since(started), statusCode)
+
+			attrs := []any{
+				"method", c.Request.Method,
+				"path", c.Request.URL.Path,
+				"status", statusCode,
+				"duration", time.Since(started).String(),
+				"remote", c.Request.RemoteAddr,
+			}
+			if id := RequestIDFrom(c); id != "" {
+				attrs = append(attrs, "request_id", id)
+			}
+			if err != nil {
+				attrs = append(attrs, "error", err.Error())
+				slog.Error("request", attrs...)
+			} else {
+				slog.Info("request", attrs...)
+			}
 			return err
 		}
 	}

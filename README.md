@@ -25,6 +25,11 @@
 - SFTP upload transport с SHA-256 checksum verification после загрузки
 - in-process scheduler для периодических задач
 - sequential pipelines для задач отгрузки файлов, ETL и фоновых workflow
+- auth: bcrypt, сессии в БД с ротацией токенов, middleware `Required`/`Optional`
+- authz: композируемые политики доступа, проверка одним SQL-запросом
+- presigned PUT: прямая загрузка клиент → S3 без проксирования
+- валидация структур, CSRF, rate limit по IP (Redis), security-заголовки
+- graceful shutdown с закрытием сервисов, request-id + структурные логи (slog)
 
 ## Подключение
 
@@ -610,6 +615,109 @@ err := ordin.NewMigrator(db).Run(context.Background(), "migrations")
 ```go
 ordin.MustMigrate(db, "migrations")
 ```
+
+## Presigned PUT: прямая загрузка клиент → S3
+
+Большие файлы не обязаны проходить через приложение. Двухшаговый сценарий:
+
+```go
+// Шаг 1: сервер выдаёт presigned PUT URL
+app.Post("/uploads/presign", func(c *ordin.Context) error {
+    key := "uploads/" + uuid.NewString() + ".zip"
+    url, err := c.MustStorage().(*ordin.S3Storage).PresignPut(
+        c.Ctx(), key, 15*time.Minute,
+        ordin.WithContentType("application/zip"), // клиент ОБЯЗАН прислать тот же Content-Type
+    )
+    if err != nil {
+        return err
+    }
+    return c.OK(map[string]string{"key": key, "url": url})
+})
+
+// Клиент делает PUT напрямую в S3: PUT <url> с телом файла.
+
+// Шаг 2: сервер проверяет и регистрирует объект
+app.Post("/uploads/complete", func(c *ordin.Context) error {
+    // storage.Exists(ctx, key) / storage.URL(ctx, key, time.Hour) ...
+    return c.NoContent()
+})
+```
+
+## Auth: регистрация, сессии, middleware
+
+Пакет `auth` — сессионная аутентификация «как в Laravel»: bcrypt-пароли, сессии
+в БД (только SHA-256 хеш токена), httpOnly + SameSite=Lax cookie, ротация
+токена при каждом запросе, скользящий TTL.
+
+```go
+app := ordin.New(ordin.Dev(), ordin.WithAuth(db))
+auth.MustMigrate(db) // создаёт таблицы users и sessions (идемпотентно)
+
+app.Post("/register", auth.RegisterHandler)
+app.Post("/login", auth.LoginHandler)
+app.Post("/logout", auth.LogoutHandler, auth.Required())
+
+api := app.Route("/api", auth.Required())
+api.Get("/me", func(c *ordin.Context) error {
+    return c.OK(auth.CurrentUser(c)) // пароль никогда не попадает в JSON
+})
+
+// Optional(): анонимы проходят, но авторизованный пользователь доступен:
+app.Get("/feed", feedHandler, auth.Optional())
+```
+
+## Безопасность: валидация, CSRF, rate limit, заголовки
+
+```go
+import (
+    "github.com/savuerka/ordin/auth"
+    "github.com/savuerka/ordin/ratelimit"
+    "github.com/savuerka/ordin/secure"
+    "github.com/savuerka/ordin/validate"
+)
+
+// Валидация структур
+user, err := ordin.Bind[User](c)
+if err := c.Validate(user, validate.Rules{
+    "Email": "required,email",
+    "Name":  "required,min=2,max=64",
+}); err != nil {
+    return c.BadRequest(err.Error())
+}
+
+// CSRF (double-submit cookie) поверх сессий
+app.Use(auth.CSRF())
+
+// Rate limit по IP поверх Redis (атомарный INCR+EXPIRE)
+app.Post("/login", auth.LoginHandler, ratelimit.PerIP(redis, 5, time.Minute))
+
+// Security-заголовки: nosniff, X-Frame-Options, CSP, опционально HSTS
+app.Use(secure.Headers())
+```
+
+## Authz: политики доступа одним SQL-запросом
+
+```go
+import "github.com/savuerka/ordin/authz"
+
+policy := authz.New("view-document").
+    Allow(authz.Public()).                                               // публичный ресурс
+    Allow(authz.Owner("documents", "owner_id")).                         // владелец
+    Allow(authz.Member("document_members", "document_id", "user_id")).   // участник
+    Allow(authz.GroupMember("document_groups", "document_id", "group_id")) // через группу
+
+// Все условия проверяются одним SQL (UNION), без N запросов.
+// Аноним проходит только при authz.Public(), иначе 401; отказ — 403.
+app.Get("/documents/{id}", authz.Require(db, policy), ShowDocument)
+```
+
+## Graceful shutdown
+
+`app.Run()` ловит SIGINT/SIGTERM, дожидается завершения принятых запросов
+(по умолчанию 10s, настраивается `ordin.WithShutdownTimeout`), затем закрывает
+сервисы, зарегистрированные через `WithQueue`/`WithCache`/`WithSFTP`/
+`WithCloser`, в обратном порядке регистрации. HTTP-сервер стартует с
+безопасными таймаутами (ReadHeader/Read/Write/Idle).
 
 ## Запуск примера
 

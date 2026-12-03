@@ -148,12 +148,13 @@ func WithMiddleware(middlewares ...Middleware) Option {
 	}
 }
 
-// Dev enables a small development preset: panic recovery, request logging and
-// verbose error responses (internal error text is returned to the client).
+// Dev enables a small development preset: panic recovery, request ids,
+// request logging and verbose error responses (internal error text is
+// returned to the client).
 func Dev() Option {
 	return func(app *App) {
 		app.Router.config.debug = true
-		app.Use(Recover(), Logger())
+		app.Use(Recover(), RequestID(), Logger())
 	}
 }
 

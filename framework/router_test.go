@@ -185,3 +185,26 @@ func TestContextSetGet(t *testing.T) {
 		t.Fatalf("Set/Get broken: %q", got)
 	}
 }
+
+func TestRequestIDMiddleware(t *testing.T) {
+	r := NewRouter()
+	r.Get("/x", func(c *Context) error {
+		return c.Text(200, RequestIDFrom(c))
+	}, RequestID())
+
+	// Generated id.
+	rec := serve(t, r, http.MethodGet, "/x")
+	id := rec.Header().Get("X-Request-ID")
+	if id == "" || rec.Body.String() != id {
+		t.Fatalf("generated id mismatch: header=%q body=%q", id, rec.Body.String())
+	}
+
+	// Incoming id is reused.
+	req := httptest.NewRequest(http.MethodGet, "/x", nil)
+	req.Header.Set("X-Request-ID", "my-trace-1")
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Header().Get("X-Request-ID") != "my-trace-1" {
+		t.Fatalf("incoming id must be reused: %q", rec.Header().Get("X-Request-ID"))
+	}
+}
